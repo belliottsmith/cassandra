@@ -26,7 +26,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import accord.primitives.Keys;
-import accord.topology.TopologyMismatch;
+import accord.topology.TopologyIncompatible;
 import accord.utils.async.AsyncResults;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -66,7 +66,7 @@ public class AccordResultTest
         try
         {
             thread.setUncaughtExceptionHandler((ignore, failure) -> uncaught.set(failure));
-            coordinate.setFailure(new TopologyMismatch("table was dropped"));
+            coordinate.setFailure(new TopologyIncompatible("table was dropped"));
         }
         finally
         {
