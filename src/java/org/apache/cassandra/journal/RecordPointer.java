@@ -24,6 +24,8 @@ import com.google.common.primitives.Longs;
 // TODO: make this available in the accord table as an ID
 public class RecordPointer implements Comparable<RecordPointer>
 {
+    public static final RecordPointer NONE = new RecordPointer(0, 0, 0);
+
     public final long segment; // unique segment id
     public final int position; // record start position within the segment
     public final long writtenAt; // only set for periodic mode
