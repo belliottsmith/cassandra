@@ -229,7 +229,7 @@ public class JournalRangeIndex extends SemiSyncIntervalTree<Object[]> implements
 
         boolean isMaybeRelevant(TxnIdInterval txnIdInterval)
         {
-            return relevance(txnIdInterval.txnId, null, null, null, Ranges.of(txnIdInterval)) != IRRELEVANT;
+            return maxRelevance(txnIdInterval.txnId, null, null, null, Ranges.of(txnIdInterval)) != IRRELEVANT;
         }
 
         @Override
