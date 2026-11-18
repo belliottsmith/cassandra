@@ -41,6 +41,7 @@ import org.apache.cassandra.service.accord.execution.AccordCacheEntryQueue.Remov
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -463,6 +464,86 @@ public class AccordCacheEntryQueueTest
         check(q);
         assertTrue(isRunnable(q, only));
         assertEquals(Arrays.asList(only), drain(q));
+    }
+
+    /**
+     * {@link AccordCacheEntryQueue#onlyOther} finds the other of exactly two queued tasks, in whichever regions they
+     * hold their positions
+     */
+    @Test
+    public void onlyOtherFindsTheOtherOfTwo()
+    {
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> absent = task(0);
+        {
+            // fifo ahead of priority
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> fifo = fifoTask(5), priority = task(1);
+            q.addPrioritised(owner, priority);
+            q.addFifo(owner, fifo);
+            assertSame(priority, q.onlyOther(fifo));
+            assertSame(fifo, q.onlyOther(priority));
+            assertNull(q.onlyOther(absent));
+        }
+        {
+            // two fifo
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> first = fifoTask(1), second = fifoTask(2);
+            q.addFifo(owner, first);
+            q.addFifo(owner, second);
+            assertSame(second, q.onlyOther(first));
+            assertSame(first, q.onlyOther(second));
+        }
+        {
+            // fifo ahead of the bag
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> fifo = fifoTask(1), bagged = task(9);
+            q.addUnsequenced(owner, bagged);
+            q.addFifo(owner, fifo);
+            assertSame(bagged, q.onlyOther(fifo));
+            assertSame(fifo, q.onlyOther(bagged));
+        }
+        {
+            // two priority, and then a third
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> first = task(1), second = task(2), third = fifoTask(3);
+            q.addPrioritised(owner, first);
+            q.addPrioritised(owner, second);
+            assertSame(second, q.onlyOther(first));
+            assertSame(first, q.onlyOther(second));
+            q.addFifo(owner, third);
+            assertNull(q.onlyOther(first));
+            assertNull(q.onlyOther(third));
+        }
+        {
+            // alone
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> only = task(1);
+            q.addPrioritised(owner, only);
+            assertNull(q.onlyOther(only));
+        }
+    }
+
+    /**
+     * {@link AccordCacheEntryQueue#firstOvertakenByFifo} returns the lowest promotable priority claim that sorts ahead of
+     * the overtaker, and nothing that sorts behind it
+     */
+    @Test
+    public void firstOvertakenByFifoSkipsUnpromotableAndStopsAtOvertaker()
+    {
+        AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> unpromotable = task(1), promotable = task(2), alsoPromotable = task(3), behind = task(7);
+        when(promotable.isPromotableToFifo()).thenReturn(true);
+        when(alsoPromotable.isPromotableToFifo()).thenReturn(true);
+        when(behind.isPromotableToFifo()).thenReturn(true);
+        for (SafeTask<?> task : Arrays.asList(unpromotable, promotable, alsoPromotable, behind))
+            q.addPrioritised(owner, task);
+
+        assertSame(promotable, q.firstOvertakenByFifo(fifoTask(5)));
+        // only claims sorting strictly ahead of the overtaker were overtaken by it
+        assertNull(q.firstOvertakenByFifo(fifoTask(2)));
+        assertNull(q.firstOvertakenByFifo(fifoTask(1)));
     }
 
     /** a task that is fifo, with an empty refs map so the queue cannot infer a position for it from a held reference */
@@ -1120,6 +1201,45 @@ public class AccordCacheEntryQueueTest
         assertSame(RunnableStatus.NEWLY_RUNNABLE, q.addUnsequenced(owner, second));
         check(q);
         verify(first, never()).onChangeRunnableStatus(owner, RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING);
+    }
+
+    /**
+     * A prioritised arrival sorts the bag members that precede it into the sorted region, so the first of them goes from
+     * runnable in a bag (blocking nobody) to the sorted head with followers. The others are revoked, and the head must
+     * be told it now blocks them, as it is when a single bag member is promoted.
+     */
+    @Test
+    public void hintsTheBagMemberThatSortingMakesHead()
+    {
+        AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> first = task(1), second = task(2), arriving = task(3);
+        assertSame(RunnableStatus.NEWLY_RUNNABLE, q.addUnsequenced(owner, first));
+        assertSame(RunnableStatus.NEWLY_RUNNABLE, q.addUnsequenced(owner, second));
+        verify(first, never()).onChangeRunnableStatus(owner, RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING);
+
+        assertSame(RunnableStatus.NOT_RUNNABLE, q.addPrioritised(owner, arriving));
+        check(q);
+        assertSame(first, q.peekFifoOrPriority());
+        verify(second).onChangeRunnableStatus(owner, RunnableStatus.NOT_RUNNABLE);
+        verify(first).onChangeRunnableStatus(owner, RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING);
+    }
+
+    /** the same, with a bag member that sorts after the arrival and so stays in the (now blocked) bag */
+    @Test
+    public void hintsTheBagMemberThatPartialSortingMakesHead()
+    {
+        AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> first = task(1), late = task(5), arriving = task(3);
+        q.addUnsequenced(owner, first);
+        q.addUnsequenced(owner, late);
+
+        assertSame(RunnableStatus.NOT_RUNNABLE, q.addPrioritised(owner, arriving));
+        check(q);
+        assertSame(first, q.peekFifoOrPriority());
+        verify(late).onChangeRunnableStatus(owner, RunnableStatus.NOT_RUNNABLE);
+        verify(first).onChangeRunnableStatus(owner, RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING);
     }
 
     @Test

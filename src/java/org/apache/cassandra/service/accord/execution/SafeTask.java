@@ -86,6 +86,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
 
+import static accord.local.ExecutionContext.ExecutionSequence.ATOMIC;
 import static accord.local.FindKeys.DECLARED;
 import static accord.local.FindKeys.SUPERSEDING;
 import static accord.local.LoadKeys.INCR;
@@ -109,6 +110,7 @@ import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Run
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.RunnableStatus.STILL_RUNNABLE;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.CACHE_QUEUES_ENABLED;
+import static org.apache.cassandra.service.accord.execution.AccordExecutor.FIFO_PROMOTE_OVERTAKEN;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_BLOCKED_LIMIT;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_ENABLED;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_MIN_BATCH_SIZE;
@@ -429,6 +431,10 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
     @Nullable Object ranges;
     long waitingAt;
+    /**
+     * Our position in the fifo region of our cache queues, if {@link #isCacheQueuedFifo()}. Otherwise, if positive, the
+     * position we have lent to the ATOMIC consequences of our current run (see {@link #preSetup(SafeTask)}).
+     */
     long fifoAt; // TODO (expected): should not consume memory for this for all tasks (can stash in OptionalState)
 
     private volatile BiConsumer<? super R, Throwable> callback;
@@ -546,10 +552,79 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         {
             SafeTask<?> inheritRefs = (SafeTask<?>) inherit;
             if (inheritRefs.commandStore == commandStore)
-                preSetup(inheritRefs);
+            {
+                // A consequence for a transaction its parent neither declares nor holds is not a continuation of its
+                // parent's work (e.g. an exclusive sync point's local Accept may complete its coordination, and start the
+                // next), so inherits none of its parent's state; as for another CommandStore, it sets up once its parent
+                // completes. We must also not scan for range transactions while holding our parent's keys, which could
+                // block them for a long time, so we do the same if we cannot use our parent's range summaries.
+                if (hasTxnIds(inheritRefs) && mayInheritRangeScan(inheritRefs)) preSetup(inheritRefs);
+                else if (context.executionSequence() == ATOMIC)
+                    throw new UnsupportedOperationException("An ATOMIC consequence must declare a subset of its parent's transactions and, if it needs range summaries, its parent's primary transaction with no later execution time or stronger FindKeys: " + context + " vs " + inheritRefs.context);
+            }
         }
         inherit.addConsequence(this);
         return true;
+    }
+
+    /**
+     * Whether our parent has each transaction we declare, either because it declares it or because it has adopted it
+     * (e.g. a task that declares nothing may adopt any command already loaded), so that we continue its work on them.
+     * Note that range summaries are loaded for the primary transaction a task declares, so for these a declared subset
+     * is required; see {@link #mayInheritRangeScan}.
+     */
+    private boolean hasTxnIds(SafeTask<?> parent)
+    {
+        TxnId primaryTxnId = context.primaryTxnId();
+        if (primaryTxnId == null)
+            return true;
+
+        TxnId additionalTxnId = context.additionalTxnId();
+        return hasTxnId(parent, primaryTxnId) && (additionalTxnId == null || hasTxnId(parent, additionalTxnId));
+    }
+
+    private static boolean hasTxnId(SafeTask<?> parent, TxnId txnId)
+    {
+        return parent.context.contains(txnId) || (parent.refs != null && parent.refs.get(txnId) instanceof SaferCommand);
+    }
+
+    /**
+     * Whether, if we inherit our parent's range scan, we may also use the range summaries it loaded. A range index
+     * loader filters the range transactions it finds for its primary transaction, execution time and FindKeys, so
+     * these must be a superset of those we would load ourselves.
+     */
+    private boolean mayInheritRangeScan(SafeTask<?> parent)
+    {
+        LoadKeys loadKeys = loadKeys(context);
+        // an INCR task processes only what its parent had not yet loaded, so it inherits neither its parent's loaded
+        // keys nor its range summaries: its parent has processed these, so they are logically processed for it too
+        if (loadKeys == NONE || loadKeys == INCR)
+            return true;
+
+        Unseekables<?> keysOrRanges = context.keys();
+        if (!isKeySubset(parent, keysOrRanges) || !needsCfr(keysOrRanges))
+            return true;
+
+        if (!(parent.ranges instanceof CommandSummaries))
+            return false;
+
+        ExecutionContext parentContext = parent.context;
+        TxnId primaryTxnId = context.primaryTxnId();
+        return primaryTxnId != null && primaryTxnId.equals(parentContext.primaryTxnId())
+               && context.findKeys().compareTo(parentContext.findKeys()) <= 0
+               && context.executeAt().compareTo(parentContext.executeAt()) <= 0;
+    }
+
+    private static boolean isKeySubset(SafeTask<?> parent, Unseekables<?> keysOrRanges)
+    {
+        // IMPORTANT NOTE: isKeySubset does not mean we have all references the child task will adopt:
+        //   a range transaction might not have adopted a ref to a key we will update because that key is currently empty
+        return parent.isIncremental() ? parent.nonSync().active.containsAll(keysOrRanges) : parent.context.keys().containsAll(keysOrRanges);
+    }
+
+    private boolean needsCfr(Unseekables<?> keysOrRanges)
+    {
+        return keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
     }
 
     // to be invoked only by the CommandStore owning thread, to take references to objects already in use by the current execution
@@ -562,18 +637,16 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         setSequencedExclusive(context.executionSequence());
         if (loadKeys != NONE)
         {
+            // see mayInheritRangeScan
             boolean inheritLoadedKeys = loadKeys != INCR;
             Unseekables<?> parentKeysOrRanges = parent.context.keys();
             Unseekables<?> keysOrRanges = context.keys();
 
-            // IMPORTANT NOTE: isKeySubset does not mean we have all references the child task will adopt:
-            //   a range transaction might not have adopted a ref to a key we will update because that key is currently empty
-            boolean isKeySubset = parent.isIncremental() ? parent.nonSync().active.containsAll(keysOrRanges) : parentKeysOrRanges.containsAll(keysOrRanges);
+            boolean isKeySubset = isKeySubset(parent, keysOrRanges);
             if (isKeySubset)
             {
                 setInheritedRangeScan();
-                boolean needsCfr = keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
-                if (needsCfr && inheritLoadedKeys)
+                if (needsCfr(keysOrRanges) && inheritLoadedKeys)
                     ranges = parent.ranges;
             }
 
@@ -639,8 +712,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 }
             }
 
-            if (parent.fifoAt > 0) fifoAt = parent.fifoAt;
-            else fifoAt = executor().uniqueCreatedAt.incrementAndGet();
+            // a parent that queues by priority lends us (and any sibling) a fifoAt, without itself becoming fifo; this
+            // identifies it as the task we overtake to take our fifo claims, see isFifoAtLender
+            if (parent.fifoAt == 0)
+                parent.fifoAt = executor().uniqueCreatedAt.incrementAndGet();
+            fifoAt = parent.fifoAt;
             // a fifo position is a cache queue position: with the queues disabled there is nowhere to take one, and
             // no ordering to provide with it
             if (CACHE_QUEUES_ENABLED)
@@ -689,7 +765,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 {
                     SaferCommand primary = (SaferCommand) refs.get(primaryTxnId);
                     SafeTask<?> lockedBy = primary.global().lockedBy();
-                    Invariants.require(lockedBy != null && lockedBy.position == position && (!lockedBy.isCacheQueuedFifo() || lockedBy.fifoAt == fifoAt));
+                    Invariants.require(lockedBy != null && lockedBy.position == position && lockedBy.fifoAt == fifoAt);
                     TxnId additionalTxnId = context.additionalTxnId();
                     if (additionalTxnId != null)
                     {
@@ -1115,6 +1191,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             setStateExclusive(WAITING_ON_TXN);
             executor().waiting.enqueue(this);
         }
+
+        // a fifo claim taken at setup (by an ATOMIC task, perhaps inheriting its parent's fifoAt) has overtaken any claims
+        // queued ahead of it by priority; this is the first point at which all of our claims are placed
+        if (isCacheQueuedFifo())
+            promoteOvertakenExclusive();
     }
 
     private void queueOnKeysExclusive()
@@ -1134,7 +1215,12 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 if (entry.isLoaded())
                 {
                     RunnableStatus status = ensureCacheQueued(entry);
-                    if (optional) addQueuedOptionalKey(entry, status);
+                    if (optional)
+                    {
+                        if (status == NEWLY_BLOCKING_RUNNABLE && isFifoAtLender(entry.onlyOtherQueued(this)))
+                            status = NEWLY_RUNNABLE;
+                        addQueuedOptionalKey(entry, status);
+                    }
                     else if (status == NOT_RUNNABLE)
                         incrementWaitingForKeyCount();
                 }
@@ -1144,6 +1230,16 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
         // we do this after since this is validation-only, and it's only valid once they're all inserted
         setCacheQueuedExclusive();
+    }
+
+    /**
+     * Whether {@code other} is the priority parent (or ancestor) that lent us our fifoAt. It still holds positions on
+     * the keys it did not process, which our fifo claims go ahead of, but it leaves them as soon as it has submitted us,
+     * so we do not count it as a task we block. Our siblings share our fifoAt, but are fifo.
+     */
+    private boolean isFifoAtLender(@Nullable SafeTask<?> other)
+    {
+        return other != null && isCacheQueuedFifo() && !other.isCacheQueuedFifo() && other.fifoAt == fifoAt;
     }
 
     private void waitOnKeysExclusive()
@@ -1486,11 +1582,18 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     fifoAt = executor().uniqueCreatedAt.incrementAndGet();
                     setCacheQueuedFifoExclusive();
                     refs.forEach((key, safeState) -> {
+                        // an abandoned ref is not ours to place or move: it holds either no claim, which we must not
+                        // invent, or one retained only to block others, which we never wait on
+                        if (safeState.isAbandoned())
+                            return;
                         AccordCacheEntry<?, ?, ?> entry = global(safeState);
                         RunnableStatus status = entry.moveToFifo(this);
                         if (entry.isLoaded() && entry.isCommandsForKey())
                             onKeyMovedToFifo(entry, status);
                     });
+                    // we have jumped ahead of any claims queued in front of us by priority; give (some of) them fifo
+                    // positions behind us, so that they cannot be overtaken indefinitely by later fifo claims
+                    promoteOvertakenExclusive();
                 }
 
                 if (!nonSync().prepareExclusive(this))
@@ -1539,6 +1642,156 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 nonSync().onNewBlockingHead(entry);
                 break;
         }
+    }
+
+    /*
+     * Fifo promotion of overtaken waiters.
+     *
+     * Fifo claims always run ahead of priority claims, so a task that becomes fifo on an entry (by upgrading on its first
+     * run, by being placed fifo at setup, or by being promoted here) overtakes every claim queued ahead of it there by
+     * priority. Unchecked, a stream of these on a hot entry can starve the claims they overtake indefinitely. So each time a
+     * task becomes fifo, on every entry it holds a position on we promote the waiting task it overtook with the lowest
+     * position (if any) to a fifo position behind it (it takes a fresh fifoAt). A promoted task becomes fifo on all of its
+     * entries, so we apply the same step to it, and so on, without any limit on depth.
+     *
+     * Guarantee: let W be a promotable waiter on entry E. Every fifo claim that overtakes W on E promotes the lowest
+     * promotable waiter ahead of it on E, so either W or another promotable waiter ahead of W on E. So W can be overtaken
+     * at most once more than the number of promotable waiters ever queued ahead of it on E, which is bounded, since once W
+     * is older than AGE_LIMIT new arrivals take FIFO positions behind it (modulo ORIG_HLC_FIFO's RECOVER exemption). This
+     * is why the cascade must not stop early: the last task promoted before stopping would overtake waiters on its other
+     * entries without promoting any of them. Not covered:
+     *  - non-promotable waiters (see isPromotableToFifo);
+     *  - fifo claims overtaking other fifo claims, i.e. ATOMIC consequences inheriting an older parent fifoAt (bounded by
+     *    the parent's chain of consequences);
+     *  - entries still loading: waiters there are unordered, and on load are placed behind any fifo claims, as though they
+     *    had arrived after them, so are protected only from later fifo claims (of which there are a bounded number ahead).
+     *
+     * Termination: promotion is one-way, so each task is promoted (and added to the worklist) at most once.
+     *
+     * Reentrancy: we never modify a queue while iterating it: we find a candidate before acting on it, and promoting it
+     * moves only that candidate. The notifications this delivers (to the candidate, and any head it displaces or newly
+     * blocks) never change any task's refs or queued status, so we may iterate refs throughout. Each candidate's own
+     * cascade is deferred to the worklist, so there is no recursion.
+     *
+     * Deadlock freedom: a promoted task is moved to fifo on all of its entries with a single fifoAt, so on every entry the
+     * order remains (fifo by fifoAt) < (priority by position) < unsequenced, a single total order across entries. Since a
+     * promoted task takes the newest fifoAt it joins the fifo tail on each entry, so it cannot lose runnability by moving,
+     * and never overtakes a fifo claim (including the task whose cascade promoted it, and any HOLD_QUEUE lock holder). It
+     * may overtake priority claims ahead of it on its other entries (revoking their runnability, which is permitted for
+     * waiting tasks), but those are exactly the claims it considers for promotion when it is taken from the worklist.
+     */
+
+    /**
+     * We have just become fifo on all of our entries: promote (some of) the waiting tasks we overtook, and transitively
+     * those that they overtake. See above.
+     */
+    void promoteOvertakenExclusive()
+    {
+        if (!FIFO_PROMOTE_OVERTAKEN)
+            return;
+
+        Invariants.require(CACHE_QUEUES_ENABLED && isCacheQueuedFifo());
+        try (BufferList<SafeTask<?>> promoted = new BufferList<>())
+        {
+            promoteOvertakenOnEntriesExclusive(promoted);
+            for (int i = 0 ; i < promoted.size() ; ++i)
+                promoted.get(i).promoteOvertakenOnEntriesExclusive(promoted);
+        }
+    }
+
+    /**
+     * On each of our entries, promote the first waiting task we have overtaken, adding it to {@code promoted} to have the
+     * same done for it.
+     */
+    private void promoteOvertakenOnEntriesExclusive(BufferList<SafeTask<?>> promoted)
+    {
+        refs.forEach((key, safeState) -> {
+            AccordCacheEntry<?, ?, ?> entry = movableEntry(safeState);
+            SafeTask<?> promote = entry == null ? null : entry.firstOvertakenByFifo(this);
+            if (promote != null)
+            {
+                promote.promoteToFifoExclusive();
+                promoted.add(promote);
+            }
+        });
+    }
+
+    /**
+     * Upgrade a waiting task to fifo on all of its entries, behind every existing fifo claim. The caller is
+     * responsible for then promoting the tasks this overtakes.
+     */
+    private void promoteToFifoExclusive()
+    {
+        Invariants.require(isPromotableToFifo());
+        fifoAt = executor().uniqueCreatedAt.incrementAndGet();
+        setCacheQueuedFifoExclusive();
+        refs.forEach((key, safeState) -> {
+            AccordCacheEntry<?, ?, ?> entry = movableEntry(safeState);
+            if (entry == null)
+                return;
+            RunnableStatus status = entry.moveToFifo(this);
+            if (entry.isLoaded())
+                onPromotedToFifo(entry, status);
+        });
+    }
+
+    /**
+     * The entry whose claim we may move, if any. Once we have placed our claims (waitOnTxnsExclusive), every ref that is
+     * not abandoned holds one. An abandoned ref is not ours to place or move: it holds either no claim (e.g. a continuation
+     * that found a presetup key unsafe to read never placed one), or one we retain only to block others from witnessing
+     * a partial update (onFailingKeyExclusive), which we never wait on. Leaving the latter where it is cannot introduce a
+     * wait cycle: a task queued behind it would have to also be ahead of us on one of our fifo entries, but it is either
+     * fifo, so ahead of any priority claim of ours here, or not, so behind all of our fifo claims.
+     *
+     * TODO (expected): if we introduce retries of failed keys, "never wait on" no longer holds; a retry should then
+     *  re-insert itself as fifo on the entries it retries
+     */
+    private @Nullable AccordCacheEntry<?, ?, ?> movableEntry(SafeState<?> safeState)
+    {
+        if (safeState.isAbandoned())
+            return null;
+        AccordCacheEntry<?, ?, ?> entry = global(safeState);
+        Invariants.paranoidLinearCost(entry.contains(this));
+        return entry;
+    }
+
+    /**
+     * Taking the fifo tail cannot cost us runnability on an entry, so a NOT_RUNNABLE (or STILL_RUNNABLE) response means
+     * no change, but we may have gained runnability (if there was no fifo claim, and we were not the priority head).
+     */
+    private void onPromotedToFifo(AccordCacheEntry<?, ?, ?> entry, RunnableStatus status)
+    {
+        switch (status)
+        {
+            default: throw UnhandledEnum.unknown(status);
+            case NOT_RUNNABLE:
+            case STILL_RUNNABLE:
+                break;
+            case STILL_RUNNABLE_NEWLY_BLOCKING:
+            case NEWLY_RUNNABLE:
+            case NEWLY_BLOCKING_RUNNABLE:
+                onChangeRunnableStatus(entry, status);
+                break;
+        }
+    }
+
+    /**
+     * Whether we may be upgraded to fifo while waiting, on behalf of a task that has overtaken us. Becoming fifo affects
+     * only our cache queue placement (see setCacheQueuedFifoExclusive; isAtomic is unaffected), so this is a question only of
+     * whether our claims may safely be reordered.
+     */
+    boolean isPromotableToFifo()
+    {
+        // only while waiting: a task that is preparing or running may hold locks, and must not have its claims reordered;
+        // and until WAITING_ON_TXN we have not taken our priority claims
+        if (!isState(WAITING) || isCacheQueuedFifo())
+            return false;
+
+        // a range scan may still adopt keys while we wait, which a fifo claim must not do (see addCachedKeyExclusive):
+        // the late claim would be placed by our fifoAt, ahead of later fifo claims that may already wait on us elsewhere
+        // TODO (expected): permit adopting keys while fifo by giving up on the adoption (or the promotion) if we would
+        //  overtake another fifo claim, so that waiting range scans may also be promoted
+        return !(ranges instanceof SafeTask<?>.RangeTxnScanner);
     }
 
     @Override
@@ -1712,6 +1965,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 nonSync().postRunExclusive(this, is(RUN_FAILED));
                 if (isIncremental() && !isIncrementalFinishing())
                 {
+                    // our consequences have been submitted, so have taken any fifoAt we lent them (see preSetup); a later run must
+                    // not lend it again, as its consequences would overtake any fifo claims taken since
+                    if (!isCacheQueuedFifo())
+                        fifoAt = 0;
+
                     setRunState(RUN_INCOMPLETE);
                     if (!hasIncrementalStarted())
                         setIncrementalStartedExclusive();
@@ -1830,6 +2088,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     entry.setInconsistent();
             }
 
+            // we will never wait on this entry again, but any claim we hold on it is retained until we complete (for an
+            // ATOMIC task, with the poison above, this blocks others from witnessing a partial update: see AccordFailedKeyTest
+            // R6); it is no longer ours to place or move (see movableEntry)
             safeState.setAbandoned();
 
             OptionalState optional = ensureOptional();

@@ -250,6 +250,18 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
         return q.moveToFifo(this, task);
     }
 
+    /**
+     * See {@link AccordCacheEntryQueue#firstOvertakenByFifo}. Only a loaded entry maintains a priority order, and only
+     * a full queue can have more than one claim waiting, so otherwise there is nothing to promote.
+     */
+    final @Nullable SafeTask<?> firstOvertakenByFifo(SafeTask<?> overtaker)
+    {
+        if (!isLoaded() || isUnsafeToRead() || !(queue instanceof AccordCacheEntryQueue))
+            return null;
+
+        return ((AccordCacheEntryQueue) queue).firstOvertakenByFifo(overtaker);
+    }
+
     // drains ONLY those queued with addWaitingToLoad; addFifo are included in the result but are not removed from the collection
     public final BufferList<SafeTask<?>> drainWaitingToLoad()
     {
@@ -358,7 +370,9 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
 
     private RemoveMode removeMode(RemoveMode param, SafeTask<?> task)
     {
-        return param != null ? param : CACHE_QUEUES_ENABLED &&  task.isCacheQueued() && !is(FAILED_TO_LOAD) ? REQUIRE_PRESENT : IF_PRESENT;
+        // a task that never registered (e.g. a consequence cancelled before submission, whose references were taken at
+        // preSetup) never placed any claims, even if it was marked fifo (and so cache queued) at preSetup
+        return param != null ? param : CACHE_QUEUES_ENABLED && task.isCacheQueued() && task.compareTo(Task.State.REGISTERED) >= 0 && !is(FAILED_TO_LOAD) ? REQUIRE_PRESENT : IF_PRESENT;
     }
 
     final boolean isCommandsForKey()
@@ -378,6 +392,16 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
         AccordCacheEntryQueue q = (AccordCacheEntryQueue) queue;
         Invariants.paranoidLinearCost(q.contains(task));
         return q.statusIfPresent(task);
+    }
+
+    /** if exactly two tasks hold positions here, one of them {@code self}, the other; otherwise null */
+    final @Nullable SafeTask<?> onlyOtherQueued(SafeTask<?> self)
+    {
+        // only a full queue can report a follower to a task that does not hold the lock
+        if (!(queue instanceof AccordCacheEntryQueue))
+            return null;
+
+        return ((AccordCacheEntryQueue) queue).onlyOther(self);
     }
 
     private AccordCacheEntryQueue ensureQueue()

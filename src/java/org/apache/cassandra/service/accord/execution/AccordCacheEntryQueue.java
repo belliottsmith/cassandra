@@ -20,6 +20,8 @@ package org.apache.cassandra.service.accord.execution;
 
 import java.util.Arrays;
 
+import javax.annotation.Nullable;
+
 import accord.utils.ArrayBuffers.BufferList;
 import accord.utils.Invariants;
 import accord.utils.UnhandledEnum;
@@ -368,7 +370,13 @@ class AccordCacheEntryQueue
             unsequencedSize -= (priorityTail - prevTail);
             Arrays.sort(tasks, prevTail, priorityTail, AccordCacheEntryQueue::compare);
             if (notify)
+            {
                 onChangeRunnableStatus(priorityHead + 1, priorityTail + unsequencedSize, owner, NOT_RUNNABLE);
+                // the new head was a bag member blocking nobody; the arrival follows it, but notRunnableMaybeNewlyBlocked
+                // only tells a head about its first follower, so tell it here if it already has others
+                if (totalSize() > 1)
+                    tasks[priorityHead].onChangeRunnableStatus(owner, STILL_RUNNABLE_NEWLY_BLOCKING);
+            }
         }
         return true;
     }
@@ -678,6 +686,19 @@ class AccordCacheEntryQueue
         return fifoIndexOf(task) >= 0 || priorityIndexOf(task) >= 0 || unsequencedIndexOf(task) >= 0;
     }
 
+    /** if exactly two tasks hold positions here, one of them {@code self}, the other; otherwise null */
+    @Nullable SafeTask<?> onlyOther(SafeTask<?> self)
+    {
+        if (totalSize() != 2)
+            return null;
+
+        // the priority and unsequenced regions are contiguous from priorityHead
+        int fifoSize = fifoSize();
+        SafeTask<?> first = fifoSize > 0 ? tasks[fifoHead] : tasks[priorityHead];
+        SafeTask<?> second = fifoSize > 1 ? tasks[fifoHead - 1] : tasks[priorityHead + 1 - fifoSize];
+        return first == self ? second : second == self ? first : null;
+    }
+
     /**
      * remove the task, and notify any newly runnable prefix
      */
@@ -814,6 +835,24 @@ class AccordCacheEntryQueue
                 return i;
         }
         return -1;
+    }
+
+    /**
+     * The first task in the priority region that sorts strictly ahead of {@code overtaker} and is promotable to fifo,
+     * i.e. the lowest such claim {@code overtaker} has overtaken by taking a fifo position; or null. The unsequenced
+     * region never sorts ahead of the priority tail, so need not be consulted.
+     */
+    @Nullable SafeTask<?> firstOvertakenByFifo(SafeTask<?> overtaker)
+    {
+        for (int i = priorityHead; i < priorityTail; ++i)
+        {
+            SafeTask<?> next = tasks[i];
+            if (compare(next, overtaker) >= 0)
+                break;
+            if (next.isPromotableToFifo())
+                return next;
+        }
+        return null;
     }
 
     RunnableStatus moveToFifo(AccordCacheEntry<?, ?, ?> owner, SafeTask<?> task)
