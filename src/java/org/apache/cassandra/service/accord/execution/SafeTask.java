@@ -86,6 +86,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
 
+import static accord.local.ExecutionContext.ExecutionSequence.ATOMIC;
 import static accord.local.FindKeys.DECLARED;
 import static accord.local.FindKeys.SUPERSEDING;
 import static accord.local.LoadKeys.INCR;
@@ -552,10 +553,79 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         {
             SafeTask<?> inheritRefs = (SafeTask<?>) inherit;
             if (inheritRefs.commandStore == commandStore)
-                preSetup(inheritRefs);
+            {
+                // A consequence for a transaction its parent neither declares nor holds is not a continuation of its
+                // parent's work (e.g. an exclusive sync point's local Accept may complete its coordination, and start the
+                // next), so inherits none of its parent's state; as for another CommandStore, it sets up once its parent
+                // completes. We must also not scan for range transactions while holding our parent's keys, which could
+                // block them for a long time, so we do the same if we cannot use our parent's range summaries.
+                if (hasTxnIds(inheritRefs) && mayInheritRangeScan(inheritRefs)) preSetup(inheritRefs);
+                else if (context.executionSequence() == ATOMIC)
+                    throw new UnsupportedOperationException("An ATOMIC consequence must declare a subset of its parent's transactions and, if it needs range summaries, its parent's primary transaction with no later execution time or stronger FindKeys: " + context + " vs " + inheritRefs.context);
+            }
         }
         inherit.addConsequence(this);
         return true;
+    }
+
+    /**
+     * Whether our parent has each transaction we declare, either because it declares it or because it has adopted it
+     * (e.g. a task that declares nothing may adopt any command already loaded), so that we continue its work on them.
+     * Note that range summaries are loaded for the primary transaction a task declares, so for these a declared subset
+     * is required; see {@link #mayInheritRangeScan}.
+     */
+    private boolean hasTxnIds(SafeTask<?> parent)
+    {
+        TxnId primaryTxnId = context.primaryTxnId();
+        if (primaryTxnId == null)
+            return true;
+
+        TxnId additionalTxnId = context.additionalTxnId();
+        return hasTxnId(parent, primaryTxnId) && (additionalTxnId == null || hasTxnId(parent, additionalTxnId));
+    }
+
+    private static boolean hasTxnId(SafeTask<?> parent, TxnId txnId)
+    {
+        return parent.context.contains(txnId) || (parent.refs != null && parent.refs.get(txnId) instanceof SaferCommand);
+    }
+
+    /**
+     * Whether, if we inherit our parent's range scan, we may also use the range summaries it loaded. A range index
+     * loader filters the range transactions it finds for its primary transaction, execution time and FindKeys, so
+     * these must be a superset of those we would load ourselves.
+     */
+    private boolean mayInheritRangeScan(SafeTask<?> parent)
+    {
+        LoadKeys loadKeys = loadKeys(context);
+        // an INCR task processes only what its parent had not yet loaded, so it inherits neither its parent's loaded
+        // keys nor its range summaries: its parent has processed these, so they are logically processed for it too
+        if (loadKeys == NONE || loadKeys == INCR)
+            return true;
+
+        Unseekables<?> keysOrRanges = context.keys();
+        if (!isKeySubset(parent, keysOrRanges) || !needsCfr(keysOrRanges))
+            return true;
+
+        if (!(parent.ranges instanceof CommandSummaries))
+            return false;
+
+        ExecutionContext parentContext = parent.context;
+        TxnId primaryTxnId = context.primaryTxnId();
+        return primaryTxnId != null && primaryTxnId.equals(parentContext.primaryTxnId())
+               && context.findKeys().compareTo(parentContext.findKeys()) <= 0
+               && context.executeAt().compareTo(parentContext.executeAt()) <= 0;
+    }
+
+    private static boolean isKeySubset(SafeTask<?> parent, Unseekables<?> keysOrRanges)
+    {
+        // IMPORTANT NOTE: isKeySubset does not mean we have all references the child task will adopt:
+        //   a range transaction might not have adopted a ref to a key we will update because that key is currently empty
+        return parent.isIncremental() ? parent.nonSync().active.containsAll(keysOrRanges) : parent.context.keys().containsAll(keysOrRanges);
+    }
+
+    private boolean needsCfr(Unseekables<?> keysOrRanges)
+    {
+        return keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
     }
 
     // to be invoked only by the CommandStore owning thread, to take references to objects already in use by the current execution
@@ -568,18 +638,16 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         setSequencedExclusive(context.executionSequence());
         if (loadKeys != NONE)
         {
+            // see mayInheritRangeScan
             boolean inheritLoadedKeys = loadKeys != INCR;
             Unseekables<?> parentKeysOrRanges = parent.context.keys();
             Unseekables<?> keysOrRanges = context.keys();
 
-            // IMPORTANT NOTE: isKeySubset does not mean we have all references the child task will adopt:
-            //   a range transaction might not have adopted a ref to a key we will update because that key is currently empty
-            boolean isKeySubset = parent.isIncremental() ? parent.nonSync().active.containsAll(keysOrRanges) : parentKeysOrRanges.containsAll(keysOrRanges);
+            boolean isKeySubset = isKeySubset(parent, keysOrRanges);
             if (isKeySubset)
             {
                 setInheritedRangeScan();
-                boolean needsCfr = keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
-                if (needsCfr && inheritLoadedKeys)
+                if (needsCfr(keysOrRanges) && inheritLoadedKeys)
                     ranges = parent.ranges;
             }
 
