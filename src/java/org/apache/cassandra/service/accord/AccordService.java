@@ -46,6 +46,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.api.ProtocolModifiers;
+import accord.api.ProtocolModifiers.MediumPath;
 import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
@@ -91,6 +92,7 @@ import accord.topology.TopologyRange;
 import accord.utils.DefaultRandom;
 import accord.utils.Invariants;
 import accord.utils.Reduce;
+import accord.utils.TinyEnumSet;
 import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncResult;
@@ -188,8 +190,6 @@ import static accord.local.durability.DurabilityService.SyncRemote.All;
 import static accord.messages.SimpleReply.Ok;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
-import static accord.primitives.TxnId.MediumPath.NoMediumPath;
-import static accord.primitives.TxnId.MediumPath.TrackStable;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -540,10 +540,8 @@ public class AccordService implements IAccordService, Shutdownable
             ProtocolModifiers.Configure.setPermitAtomicIncrementalTasks(config.permit_atomic_incremental_tasks);
         if (config.permit_fast_path != null)
             ProtocolModifiers.Configure.setPermittedFastPaths(new FastPaths(Stream.of(FastPath.values()).filter(fp -> fp.compareTo(config.permit_fast_path) <= 0).toArray(FastPath[]::new)));
-        if (config.permit_track_stable_medium_path != null)
-            ProtocolModifiers.Configure.setDefaultMediumPath(config.permit_track_stable_medium_path ? TrackStable : NoMediumPath);
-        if (config.permit_fast_quorum_medium_path != null)
-            ProtocolModifiers.Configure.setPermitFastQuorumMediumPath(config.permit_fast_quorum_medium_path);
+        if (config.permit_medium_path != null)
+            ProtocolModifiers.Configure.setPermittedMediumPaths(TinyEnumSet.of(config.permit_medium_path.toArray(MediumPath[]::new)));
         if (Boolean.TRUE.equals(config.always_inform_durable_single_key))
             ProtocolModifiers.Configure.setInformOfSingleKeyDurabilityIfDepsSizeAtLeast(0);
         if (config.replica_execution != null)

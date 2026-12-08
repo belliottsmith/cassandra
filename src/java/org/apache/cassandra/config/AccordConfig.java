@@ -18,10 +18,12 @@
 
 package org.apache.cassandra.config;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
+import accord.api.ProtocolModifiers;
 import accord.api.ProtocolModifiers.CleanCfkBefore;
 import accord.api.ProtocolModifiers.CoordinatorBacklogExecution;
 import accord.api.ProtocolModifiers.FastExecution;
@@ -340,8 +342,7 @@ public class AccordConfig
     public Boolean permit_atomic_incremental_tasks;
     public Boolean permit_coordinator_local_execution; // if disabled, the privileged coordinator optimisation will be counter-productive and should also be disabled
     public TxnId.FastPath permit_fast_path;
-    public Boolean permit_track_stable_medium_path;
-    public Boolean permit_fast_quorum_medium_path;
+    public List<ProtocolModifiers.MediumPath> permit_medium_path;
     public Boolean always_inform_durable_single_key;
     public ReplicaExecution replica_execution;
     public Float replica_execution_distributed_persist_chance;

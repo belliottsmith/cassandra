@@ -259,7 +259,6 @@ public class AccordDebugKeyspaceTest extends CQLTester
             config.accord.queue_thread_count = new OptionaldPositiveInt(1);
             config.accord.command_store_shard_count = new OptionaldPositiveInt(1);
             config.accord.enable_virtual_debug_only_keyspace = true;
-            config.accord.permit_fast_quorum_medium_path = true;
             return config;
         });
         daemonInitialization();
