@@ -28,10 +28,16 @@ import accord.local.AbstractDurableBeforeTest.DurableBeforeLinear;
 import accord.local.CommandStores;
 import accord.local.DurableBefore;
 import accord.local.MaxConflicts;
+import accord.local.MaxDecidedRX;
 import accord.local.Node;
 import accord.local.RedundantBefore;
+import accord.local.RedundantStatus;
 import accord.primitives.Ranges;
+import accord.primitives.Routable;
+import accord.primitives.Routable.Domain;
 import accord.primitives.Timestamp;
+import accord.primitives.Txn;
+import accord.primitives.Txn.Kind;
 import accord.primitives.TxnId;
 import accord.utils.AccordGens;
 import accord.utils.Gen;
@@ -192,7 +198,7 @@ public class CommandStoreSerializersTest
         TxnId decidedId = new TxnId(1, 10, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(1));
         TxnId appliedId = new TxnId(1, 20, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(1));
         MaxDecidedRX result = MaxDecidedRX.EMPTY.update(Ranges.of(decided, gap), decidedId)
-                                                .withAppliedAtQuorum(RedundantBefore.create(Ranges.of(applied), appliedId, SomeStatus.QUORUM_APPLIED_ONLY));
+                                                .withAppliedAtQuorum(RedundantBefore.create(Ranges.of(applied), appliedId, RedundantStatus.SomeStatus.QUORUM_APPLIED_ONLY));
         Assert.assertEquals(appliedId, result.get(new TokenKey(table, new Murmur3Partitioner.LongToken(150))).appliedAtQuorum);
         return result;
     }

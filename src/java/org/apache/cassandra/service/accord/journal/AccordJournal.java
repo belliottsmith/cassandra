@@ -442,7 +442,7 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
     }
 
     // we track writes only for AccordCommandStore, the only store we use in production
-    private static @Nullable RecordPointer latestJournalWrite(CommandStore store)
+    private static RecordPointer latestJournalWrite(CommandStore store)
     {
         if (!(store instanceof AccordCommandStore))
             throw new UnsupportedOperationException("Journal durability is tracked only for AccordCommandStore, not " + store.getClass().getName());

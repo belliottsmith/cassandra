@@ -142,7 +142,7 @@ import static org.apache.cassandra.service.accord.serializers.CommandStoreSerial
 import static org.apache.cassandra.service.accord.serializers.CommandStoreSerializers.rejectBefore;
 import static org.apache.cassandra.service.accord.serializers.CommandStoreSerializers.txnListener;
 
-public class AccordCommandStore extends CommandStore
+public final class AccordCommandStore extends CommandStore
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordCommandStore.class);
     /** a stalled durability report repeats on every attempt, so it must be loud but not unbounded */
@@ -229,8 +229,7 @@ public class AccordCommandStore extends CommandStore
 
     public volatile String loggingId;
     public final Journal journal;
-    // the latest journal record written by this store; accessed only by this store's (exclusive) executor
-    private @Nullable RecordPointer latestJournalWrite;
+    private RecordPointer latestJournalWrite = RecordPointer.NONE;
     private final AccordExecutor sharedExecutor;
     private final ExclusiveExecutor exclusiveExecutor;
     private final ExclusiveCaches caches;
@@ -400,7 +399,7 @@ public class AccordCommandStore extends CommandStore
         latestJournalWrite = pointer;
     }
 
-    public @Nullable RecordPointer latestJournalWrite()
+    public RecordPointer latestJournalWrite()
     {
         return latestJournalWrite;
     }
