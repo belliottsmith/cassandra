@@ -22,6 +22,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.Predicate;
 
+import javax.annotation.Nullable;
+
 import accord.utils.ArrayBuffers.BufferList;
 import accord.utils.Invariants;
 import accord.utils.UnhandledEnum;
@@ -684,6 +686,19 @@ class AccordCacheEntryQueue
     boolean contains(SafeTask<?> task)
     {
         return fifoIndexOf(task) >= 0 || priorityIndexOf(task) >= 0 || unsequencedIndexOf(task) >= 0;
+    }
+
+    /** if exactly two tasks hold positions here, one of them {@code self}, the other; otherwise null */
+    @Nullable SafeTask<?> onlyOther(SafeTask<?> self)
+    {
+        if (totalSize() != 2)
+            return null;
+
+        // the priority and unsequenced regions are contiguous from priorityHead
+        int fifoSize = fifoSize();
+        SafeTask<?> first = fifoSize > 0 ? tasks[fifoHead] : tasks[priorityHead];
+        SafeTask<?> second = fifoSize > 1 ? tasks[fifoHead - 1] : tasks[priorityHead + 1 - fifoSize];
+        return first == self ? second : second == self ? first : null;
     }
 
     /**

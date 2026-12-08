@@ -41,6 +41,7 @@ import org.apache.cassandra.service.accord.execution.AccordCacheEntryQueue.Remov
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -463,6 +464,64 @@ public class AccordCacheEntryQueueTest
         check(q);
         assertTrue(isRunnable(q, only));
         assertEquals(Arrays.asList(only), drain(q));
+    }
+
+    /**
+     * {@link AccordCacheEntryQueue#onlyOther} finds the other of exactly two queued tasks, in whichever regions they
+     * hold their positions
+     */
+    @Test
+    public void onlyOtherFindsTheOtherOfTwo()
+    {
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> absent = task(0);
+        {
+            // fifo ahead of priority
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> fifo = fifoTask(5), priority = task(1);
+            q.addPrioritised(owner, priority);
+            q.addFifo(owner, fifo);
+            assertSame(priority, q.onlyOther(fifo));
+            assertSame(fifo, q.onlyOther(priority));
+            assertNull(q.onlyOther(absent));
+        }
+        {
+            // two fifo
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> first = fifoTask(1), second = fifoTask(2);
+            q.addFifo(owner, first);
+            q.addFifo(owner, second);
+            assertSame(second, q.onlyOther(first));
+            assertSame(first, q.onlyOther(second));
+        }
+        {
+            // fifo ahead of the bag
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> fifo = fifoTask(1), bagged = task(9);
+            q.addUnsequenced(owner, bagged);
+            q.addFifo(owner, fifo);
+            assertSame(bagged, q.onlyOther(fifo));
+            assertSame(fifo, q.onlyOther(bagged));
+        }
+        {
+            // two priority, and then a third
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> first = task(1), second = task(2), third = fifoTask(3);
+            q.addPrioritised(owner, first);
+            q.addPrioritised(owner, second);
+            assertSame(second, q.onlyOther(first));
+            assertSame(first, q.onlyOther(second));
+            q.addFifo(owner, third);
+            assertNull(q.onlyOther(first));
+            assertNull(q.onlyOther(third));
+        }
+        {
+            // alone
+            AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+            SafeTask<?> only = task(1);
+            q.addPrioritised(owner, only);
+            assertNull(q.onlyOther(only));
+        }
     }
 
     /** a task that is fifo, with an empty refs map so the queue cannot infer a position for it from a held reference */

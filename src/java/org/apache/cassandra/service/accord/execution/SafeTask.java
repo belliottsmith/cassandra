@@ -216,12 +216,6 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         ObjectHashSet<RoutingKey> blocking, notBlocking;
         int loaded, processed;
         boolean alwaysReady;
-        /**
-         * A parent that queues by priority, so that our fifo claims go ahead of the positions it still holds on the
-         * keys it did not process. It leaves those queues as soon as it has submitted us, so we do not count it as a
-         * task we block. Cleared once we have taken our positions.
-         */
-        @Nullable SafeTask<?> priorityParent;
 
         NonSyncState(SafeTask<R> owner, ExecutionContext context)
         {
@@ -437,6 +431,10 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
     @Nullable Object ranges;
     long waitingAt;
+    /**
+     * Our position in the fifo region of our cache queues, if {@link #isCacheQueuedFifo()}. Otherwise, if positive, the
+     * position we have lent to the ATOMIC consequences of our current run (see {@link #preSetup(SafeTask)}).
+     */
     long fifoAt; // TODO (expected): should not consume memory for this for all tasks (can stash in OptionalState)
 
     private volatile BiConsumer<? super R, Throwable> callback;
@@ -714,13 +712,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 }
             }
 
-            if (parent.fifoAt > 0) fifoAt = parent.fifoAt;
-            else
-            {
-                fifoAt = executor().uniqueCreatedAt.incrementAndGet();
-                if (isNonSync())
-                    nonSync().priorityParent = parent;
-            }
+            // a parent that queues by priority lends us (and any sibling) a fifoAt, without itself becoming fifo; this
+            // identifies it as the task we overtake to take our fifo claims, see isFifoAtLender
+            if (parent.fifoAt == 0)
+                parent.fifoAt = executor().uniqueCreatedAt.incrementAndGet();
+            fifoAt = parent.fifoAt;
             // a fifo position is a cache queue position: with the queues disabled there is nowhere to take one, and
             // no ordering to provide with it
             if (CACHE_QUEUES_ENABLED)
@@ -769,7 +765,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 {
                     SaferCommand primary = (SaferCommand) refs.get(primaryTxnId);
                     SafeTask<?> lockedBy = primary.global().lockedBy();
-                    Invariants.require(lockedBy != null && lockedBy.position == position && (!lockedBy.isCacheQueuedFifo() || lockedBy.fifoAt == fifoAt));
+                    Invariants.require(lockedBy != null && lockedBy.position == position && lockedBy.fifoAt == fifoAt);
                     TxnId additionalTxnId = context.additionalTxnId();
                     if (additionalTxnId != null)
                     {
@@ -1221,8 +1217,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     RunnableStatus status = ensureCacheQueued(entry);
                     if (optional)
                     {
-                        SafeTask<?> parent = nonSync().priorityParent;
-                        if (status == NEWLY_BLOCKING_RUNNABLE && parent != null && entry.isOnlyOtherQueued(parent))
+                        if (status == NEWLY_BLOCKING_RUNNABLE && isFifoAtLender(entry.onlyOtherQueued(this)))
                             status = NEWLY_RUNNABLE;
                         addQueuedOptionalKey(entry, status);
                     }
@@ -1233,11 +1228,18 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             }
         });
 
-        if (isNonSync())
-            nonSync().priorityParent = null;
-
         // we do this after since this is validation-only, and it's only valid once they're all inserted
         setCacheQueuedExclusive();
+    }
+
+    /**
+     * Whether {@code other} is the priority parent (or ancestor) that lent us our fifoAt. It still holds positions on
+     * the keys it did not process, which our fifo claims go ahead of, but it leaves them as soon as it has submitted us,
+     * so we do not count it as a task we block. Our siblings share our fifoAt, but are fifo.
+     */
+    private boolean isFifoAtLender(@Nullable SafeTask<?> other)
+    {
+        return other != null && isCacheQueuedFifo() && !other.isCacheQueuedFifo() && other.fifoAt == fifoAt;
     }
 
     private void waitOnKeysExclusive()
@@ -1986,6 +1988,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 nonSync().postRunExclusive(this, is(RUN_FAILED));
                 if (isIncremental() && !isIncrementalFinishing())
                 {
+                    // our consequences have been submitted, so have taken any fifoAt we lent them (see preSetup); a later run must
+                    // not lend it again, as its consequences would overtake any fifo claims taken since
+                    if (!isCacheQueuedFifo())
+                        fifoAt = 0;
+
                     setRunState(RUN_INCOMPLETE);
                     if (!hasIncrementalStarted())
                         setIncrementalStartedExclusive();
