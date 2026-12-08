@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.function.BiConsumer;
-import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -252,15 +251,15 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
     }
 
     /**
-     * See {@link AccordCacheEntryQueue#collectOvertakenByFifo}. Only a loaded entry maintains a priority order, and only
-     * a full queue can have more than one claim waiting, so otherwise there is nothing to collect.
+     * See {@link AccordCacheEntryQueue#firstOvertakenByFifo}. Only a loaded entry maintains a priority order, and only
+     * a full queue can have more than one claim waiting, so otherwise there is nothing to promote.
      */
-    final void collectOvertakenByFifo(SafeTask<?> overtaker, int limit, Predicate<SafeTask<?>> filter, List<SafeTask<?>> into)
+    final @Nullable SafeTask<?> firstOvertakenByFifo(SafeTask<?> overtaker)
     {
-        if (limit <= 0 || !isLoaded() || isUnsafeToRead() || !(queue instanceof AccordCacheEntryQueue))
-            return;
+        if (!isLoaded() || isUnsafeToRead() || !(queue instanceof AccordCacheEntryQueue))
+            return null;
 
-        ((AccordCacheEntryQueue) queue).collectOvertakenByFifo(overtaker, limit, filter, into);
+        return ((AccordCacheEntryQueue) queue).firstOvertakenByFifo(overtaker);
     }
 
     // drains ONLY those queued with addWaitingToLoad; addFifo are included in the result but are not removed from the collection

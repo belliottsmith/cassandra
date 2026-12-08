@@ -19,8 +19,6 @@
 package org.apache.cassandra.service.accord.execution;
 
 import java.util.Arrays;
-import java.util.List;
-import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -840,24 +838,21 @@ class AccordCacheEntryQueue
     }
 
     /**
-     * Collect, in queue order (i.e. ascending {@link #compare} order), up to {@code limit} tasks from the priority region
-     * that sort strictly ahead of {@code overtaker} and satisfy {@code filter}. These are the claims that {@code overtaker}
-     * has overtaken by taking a fifo position. The unsequenced region never sorts ahead of the priority tail, so need not
-     * be consulted.
-     *
-     * Read-only: the caller may act on the result only once this has returned, so that any changes it makes to this queue
-     * (or reentrantly via notifications) cannot disturb this iteration.
+     * The first task in the priority region that sorts strictly ahead of {@code overtaker} and is promotable to fifo,
+     * i.e. the lowest such claim {@code overtaker} has overtaken by taking a fifo position; or null. The unsequenced
+     * region never sorts ahead of the priority tail, so need not be consulted.
      */
-    void collectOvertakenByFifo(SafeTask<?> overtaker, int limit, Predicate<SafeTask<?>> filter, List<SafeTask<?>> into)
+    @Nullable SafeTask<?> firstOvertakenByFifo(SafeTask<?> overtaker)
     {
-        for (int i = priorityHead; i < priorityTail && into.size() < limit; ++i)
+        for (int i = priorityHead; i < priorityTail; ++i)
         {
             SafeTask<?> next = tasks[i];
             if (compare(next, overtaker) >= 0)
                 break;
-            if (filter.test(next))
-                into.add(next);
+            if (next.isPromotableToFifo())
+                return next;
         }
+        return null;
     }
 
     RunnableStatus moveToFifo(AccordCacheEntry<?, ?, ?> owner, SafeTask<?> task)

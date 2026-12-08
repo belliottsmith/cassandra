@@ -244,11 +244,11 @@ public class AccordConfig
     /**
      * Fifo claims on cache entries always run ahead of priority claims, so a task that becomes fifo (on its first run, at
      * setup, or by this mechanism) overtakes any claims queued ahead of it by priority, and a stream of such tasks on a
-     * hot key could otherwise starve them. So on each key a task becomes fifo on, up to this many of the waiting tasks it
-     * overtook (those with the lowest positions) are also made fifo, behind it, and transitively for the tasks so
-     * promoted. One per key suffices to bound how often any waiter may be overtaken. Zero disables.
+     * hot key could otherwise starve them. So on each key a task becomes fifo on, the waiting task it overtook with the
+     * lowest position (if any) is also made fifo, behind it, and transitively for the tasks so promoted. This suffices to
+     * bound how often any waiter may be overtaken.
      */
-    public Integer queue_fifo_promote_per_key;
+    public boolean queue_fifo_promote_overtaken = true;
     /**
      * The target number of command stores to create per topology shard.
      * This determines the amount of execution parallelism possible for a given table/shard on the host.

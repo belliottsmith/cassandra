@@ -110,7 +110,7 @@ import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Run
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.RunnableStatus.STILL_RUNNABLE;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.RunnableStatus.STILL_RUNNABLE_NEWLY_BLOCKING;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.CACHE_QUEUES_ENABLED;
-import static org.apache.cassandra.service.accord.execution.AccordExecutor.FIFO_PROMOTE_PER_KEY;
+import static org.apache.cassandra.service.accord.execution.AccordExecutor.FIFO_PROMOTE_OVERTAKEN;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_BLOCKED_LIMIT;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_ENABLED;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.NONSYNC_MIN_BATCH_SIZE;
@@ -1650,10 +1650,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
      * Fifo claims always run ahead of priority claims, so a task that becomes fifo on an entry (by upgrading on its first
      * run, by being placed fifo at setup, or by being promoted here) overtakes every claim queued ahead of it there by
      * priority. Unchecked, a stream of these on a hot entry can starve the claims they overtake indefinitely. So each time a
-     * task becomes fifo, on every entry it holds a position on we promote up to FIFO_PROMOTE_PER_KEY (by default one) of
-     * the waiting tasks it overtook, choosing those with the lowest positions, to fifo positions behind it (they take a
-     * fresh fifoAt). A promoted task becomes fifo on all of its entries, so we apply the same step to it, and so on, without
-     * any limit on depth.
+     * task becomes fifo, on every entry it holds a position on we promote the waiting task it overtook with the lowest
+     * position (if any) to a fifo position behind it (it takes a fresh fifoAt). A promoted task becomes fifo on all of its
+     * entries, so we apply the same step to it, and so on, without any limit on depth.
      *
      * Guarantee: let W be a promotable waiter on entry E. Every fifo claim that overtakes W on E promotes the lowest
      * promotable waiter ahead of it on E, so either W or another promotable waiter ahead of W on E. So W can be overtaken
@@ -1669,17 +1668,17 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
      *
      * Termination: promotion is one-way, so each task is promoted (and added to the worklist) at most once.
      *
-     * Reentrancy: we never modify a queue while iterating it. Each entry's candidates are collected before any is acted
-     * on, promoting a candidate moves only that candidate, and its own cascade is deferred to the worklist. So there is no
-     * reentry into the cache entry queues, and no recursion.
+     * Reentrancy: we never modify a queue while iterating it: we find a candidate before acting on it, and promoting it
+     * moves only that candidate. The notifications this delivers (to the candidate, and any head it displaces or newly
+     * blocks) never change any task's refs or queued status, so we may iterate refs throughout. Each candidate's own
+     * cascade is deferred to the worklist, so there is no recursion.
      *
-     * Deadlock freedom: a promoted task is moved to fifo on all of its entries at once, with a single fifoAt, before
-     * anything else happens, so on every entry the order remains (fifo by fifoAt) < (priority by position) < unsequenced,
-     * a single total order across entries. Since a promoted task takes the newest fifoAt it joins the fifo tail on each
-     * entry, so it cannot lose runnability by moving, and never overtakes a fifo claim (including the task whose cascade
-     * promoted it, and any HOLD_QUEUE lock holder). It may overtake priority claims ahead of it on its other entries
-     * (revoking their runnability, which is permitted for waiting tasks), but those are exactly the claims it considers
-     * for promotion when it is taken from the worklist.
+     * Deadlock freedom: a promoted task is moved to fifo on all of its entries with a single fifoAt, so on every entry the
+     * order remains (fifo by fifoAt) < (priority by position) < unsequenced, a single total order across entries. Since a
+     * promoted task takes the newest fifoAt it joins the fifo tail on each entry, so it cannot lose runnability by moving,
+     * and never overtakes a fifo claim (including the task whose cascade promoted it, and any HOLD_QUEUE lock holder). It
+     * may overtake priority claims ahead of it on its other entries (revoking their runnability, which is permitted for
+     * waiting tasks), but those are exactly the claims it considers for promotion when it is taken from the worklist.
      */
 
     /**
@@ -1688,77 +1687,57 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
      */
     void promoteOvertakenExclusive()
     {
-        if (FIFO_PROMOTE_PER_KEY <= 0)
+        if (!FIFO_PROMOTE_OVERTAKEN)
             return;
 
         Invariants.require(CACHE_QUEUES_ENABLED && isCacheQueuedFifo());
-        ArrayList<SafeTask<?>> worklist = promoteOvertakenOnEntriesExclusive(null);
-        while (worklist != null && !worklist.isEmpty())
-            worklist = worklist.remove(worklist.size() - 1).promoteOvertakenOnEntriesExclusive(worklist);
-    }
-
-    /**
-     * On each of our entries, promote up to {@link AccordExecutor#FIFO_PROMOTE_PER_KEY} of the waiting tasks we have
-     * overtaken, adding them to {@code worklist} (which we allocate if null and required) to have the same done for them.
-     */
-    private ArrayList<SafeTask<?>> promoteOvertakenOnEntriesExclusive(@Nullable ArrayList<SafeTask<?>> worklist)
-    {
-        try (BufferList<AccordCacheEntry<?, ?, ?>> entries = new BufferList<>())
+        try (BufferList<SafeTask<?>> promoted = new BufferList<>())
         {
-            collectQueuedEntries(entries);
-            for (int i = 0 ; i < entries.size() ; ++i)
-            {
-                AccordCacheEntry<?, ?, ?> entry = entries.get(i);
-                try (BufferList<SafeTask<?>> overtaken = new BufferList<>())
-                {
-                    // collect the candidates before acting on any of them
-                    entry.collectOvertakenByFifo(this, FIFO_PROMOTE_PER_KEY, SafeTask::isPromotableToFifo, overtaken);
-                    for (int j = 0 ; j < overtaken.size() ; ++j)
-                    {
-                        SafeTask<?> promote = overtaken.get(j);
-                        // promoting a candidate moves only that candidate, so this should be impossible; but stay safe
-                        if (!Invariants.expect(promote.isPromotableToFifo(), "%s is no longer promotable, having been collected from %s", promote, entry.key()))
-                            continue;
-
-                        promote.promoteToFifoExclusive();
-                        if (worklist == null)
-                            worklist = new ArrayList<>();
-                        worklist.add(promote);
-                    }
-                }
-            }
+            promoteOvertakenOnEntriesExclusive(promoted);
+            for (int i = 0 ; i < promoted.size() ; ++i)
+                promoted.get(i).promoteOvertakenOnEntriesExclusive(promoted);
         }
-        return worklist;
     }
 
     /**
-     * Upgrade a waiting task to fifo on all of its entries at once, behind every existing fifo claim. The caller is
+     * On each of our entries, promote the first waiting task we have overtaken, adding it to {@code promoted} to have the
+     * same done for it.
+     */
+    private void promoteOvertakenOnEntriesExclusive(BufferList<SafeTask<?>> promoted)
+    {
+        refs.forEach((key, safeState) -> {
+            AccordCacheEntry<?, ?, ?> entry = movableEntry(safeState);
+            SafeTask<?> promote = entry == null ? null : entry.firstOvertakenByFifo(this);
+            if (promote != null)
+            {
+                promote.promoteToFifoExclusive();
+                promoted.add(promote);
+            }
+        });
+    }
+
+    /**
+     * Upgrade a waiting task to fifo on all of its entries, behind every existing fifo claim. The caller is
      * responsible for then promoting the tasks this overtakes.
      */
     private void promoteToFifoExclusive()
     {
         Invariants.require(isPromotableToFifo());
-        try (BufferList<AccordCacheEntry<?, ?, ?>> entries = new BufferList<>())
-        {
-            // collect first: moving may notify us, and we should not be iterating refs if it does
-            collectQueuedEntries(entries);
-
-            fifoAt = executor().uniqueCreatedAt.incrementAndGet();
-            setCacheQueuedFifoExclusive();
-            // move on every entry before anything else, so that we are never fifo on some entries and not others
-            for (int i = 0 ; i < entries.size() ; ++i)
-            {
-                AccordCacheEntry<?, ?, ?> entry = entries.get(i);
-                RunnableStatus status = entry.moveToFifo(this);
-                if (entry.isLoaded())
-                    onPromotedToFifo(entry, status);
-            }
-        }
+        fifoAt = executor().uniqueCreatedAt.incrementAndGet();
+        setCacheQueuedFifoExclusive();
+        refs.forEach((key, safeState) -> {
+            AccordCacheEntry<?, ?, ?> entry = movableEntry(safeState);
+            if (entry == null)
+                return;
+            RunnableStatus status = entry.moveToFifo(this);
+            if (entry.isLoaded())
+                onPromotedToFifo(entry, status);
+        });
     }
 
     /**
-     * The entries whose claims we may move. Once we have placed our claims (waitOnTxnsExclusive), every ref that is not
-     * abandoned holds one. An abandoned ref is not ours to place or move: it holds either no claim (e.g. a continuation
+     * The entry whose claim we may move, if any. Once we have placed our claims (waitOnTxnsExclusive), every ref that is
+     * not abandoned holds one. An abandoned ref is not ours to place or move: it holds either no claim (e.g. a continuation
      * that found a presetup key unsafe to read never placed one), or one we retain only to block others from witnessing
      * a partial update (onFailingKeyExclusive), which we never wait on. Leaving the latter where it is cannot introduce a
      * wait cycle: a task queued behind it would have to also be ahead of us on one of our fifo entries, but it is either
@@ -1767,15 +1746,13 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
      * TODO (expected): if we introduce retries of failed keys, "never wait on" no longer holds; a retry should then
      *  re-insert itself as fifo on the entries it retries
      */
-    private void collectQueuedEntries(BufferList<AccordCacheEntry<?, ?, ?>> into)
+    private @Nullable AccordCacheEntry<?, ?, ?> movableEntry(SafeState<?> safeState)
     {
-        refs.forEach((key, safeState) -> {
-            if (safeState.isAbandoned())
-                return;
-            AccordCacheEntry<?, ?, ?> entry = global(safeState);
-            Invariants.paranoidLinearCost(entry.contains(this));
-            into.add(entry);
-        });
+        if (safeState.isAbandoned())
+            return null;
+        AccordCacheEntry<?, ?, ?> entry = global(safeState);
+        Invariants.paranoidLinearCost(entry.contains(this));
+        return entry;
     }
 
     /**
@@ -2113,7 +2090,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
             // we will never wait on this entry again, but any claim we hold on it is retained until we complete (for an
             // ATOMIC task, with the poison above, this blocks others from witnessing a partial update: see AccordFailedKeyTest
-            // R6); it is no longer ours to place or move (see collectQueuedEntries)
+            // R6); it is no longer ours to place or move (see movableEntry)
             safeState.setAbandoned();
 
             OptionalState optional = ensureOptional();

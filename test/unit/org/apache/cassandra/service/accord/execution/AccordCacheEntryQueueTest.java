@@ -524,6 +524,28 @@ public class AccordCacheEntryQueueTest
         }
     }
 
+    /**
+     * {@link AccordCacheEntryQueue#firstOvertakenByFifo} returns the lowest promotable priority claim that sorts ahead of
+     * the overtaker, and nothing that sorts behind it
+     */
+    @Test
+    public void firstOvertakenByFifoSkipsUnpromotableAndStopsAtOvertaker()
+    {
+        AccordCacheEntryQueue q = new AccordCacheEntryQueue();
+        AccordCacheEntry<?, ?, ?> owner = owner();
+        SafeTask<?> unpromotable = task(1), promotable = task(2), alsoPromotable = task(3), behind = task(7);
+        when(promotable.isPromotableToFifo()).thenReturn(true);
+        when(alsoPromotable.isPromotableToFifo()).thenReturn(true);
+        when(behind.isPromotableToFifo()).thenReturn(true);
+        for (SafeTask<?> task : Arrays.asList(unpromotable, promotable, alsoPromotable, behind))
+            q.addPrioritised(owner, task);
+
+        assertSame(promotable, q.firstOvertakenByFifo(fifoTask(5)));
+        // only claims sorting strictly ahead of the overtaker were overtaken by it
+        assertNull(q.firstOvertakenByFifo(fifoTask(2)));
+        assertNull(q.firstOvertakenByFifo(fifoTask(1)));
+    }
+
     /** a task that is fifo, with an empty refs map so the queue cannot infer a position for it from a held reference */
     private static SafeTask<?> fifoTask(long position)
     {
