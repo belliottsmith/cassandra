@@ -17,12 +17,19 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
+
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import accord.topology.Shard;
 
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
@@ -30,6 +37,8 @@ import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -44,7 +53,10 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
+import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
@@ -115,6 +127,10 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
                     validateAccordReplicationFactor(newKeyspace, table.name);
             }
         }
+
+        // only in the dry run, as replaying an earlier entry that would not pass must not stop the log
+        if (!isExecuting() && !keyspace.params.replication.equals(newKeyspace.params.replication) && newKeyspace.tables.stream().anyMatch(t -> usesAccord(t.params)))
+            validateAccordReplicaChange(metadata, keyspace, newKeyspace);
 
         // Because we used to not properly validate unrecognized options, we only log a warning if we find one.
         try
@@ -189,6 +205,52 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
         {
             throw new ConfigurationException("Cannot alter RF while some endpoints are not in normal state (no range movements): " + notNormalEndpoints);
         }
+    }
+
+    private static void validateAccordReplicaChange(ClusterMetadata metadata, KeyspaceMetadata current, KeyspaceMetadata proposed)
+    {
+        DataPlacement before = metadata.placement(current.params.replication);
+        DataPlacement after = ClusterMetadataService.instance()
+                                                    .placementProvider()
+                                                    .calculatePlacements(metadata.nextEpoch(), metadata.tokenMap.toRanges(), metadata, Keyspaces.of(proposed))
+                                                    .get(proposed.params.replication);
+        validateAccordReplicaChange(proposed.name, before.writes, after.writes);
+    }
+
+    /**
+     * Accord can only bootstrap a replica if its shard retains a minority quorum of its replicas from the previous
+     * epoch, and these are not themselves bootstrapping (see accord.local.Bootstrap). Range movements add a replica
+     * before removing another so satisfy this, but a replication change takes effect in a single epoch so may not.
+     * We cannot see here whether replicas added by an earlier change have finished bootstrapping, so operators must
+     * wait for this before removing others.
+     */
+    @VisibleForTesting
+    static void validateAccordReplicaChange(String keyspace, ReplicaGroups before, ReplicaGroups after)
+    {
+        // check every range of the common refinement of both placements, each identified by its end token
+        Set<Token> ends = new TreeSet<>();
+        for (Range<Token> range : before.ranges) ends.add(range.right);
+        for (Range<Token> range : after.ranges) ends.add(range.right);
+        for (Token end : ends)
+        {
+            Set<InetAddressAndPort> prev = endpoints(before, end);
+            Set<InetAddressAndPort> next = endpoints(after, end);
+            if (prev.containsAll(next))
+                continue;
+
+            int retained = Sets.intersection(prev, next).size();
+            int required = Shard.minorityQuorumSize(next.size());
+            if (retained < required)
+                throw ire("Accord tables require at least half the replicas of each range gaining replicas to be retained, " +
+                          "but %s range %s would retain %d where %d are required (%s -> %s). Change replication in smaller " +
+                          "steps, adding replicas before removing others.",
+                          keyspace, after.forRange(end).range(), retained, required, prev, next);
+        }
+    }
+
+    private static Set<InetAddressAndPort> endpoints(ReplicaGroups groups, Token token)
+    {
+        return groups.isEmpty() ? Collections.emptySet() : groups.forRange(token).endpoints();
     }
 
     private void validateTransientReplication(KeyspaceMetadata current, KeyspaceMetadata proposed)
