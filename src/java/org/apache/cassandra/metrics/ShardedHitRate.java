@@ -206,6 +206,7 @@ public class ShardedHitRate
         snapshot.reset();
         for (HitRateShard shard : shards)
             shard.updateSnapshot(snapshot, at);
+        snapshot.lastUpdated = Clock.Global.nanoTime();
     }
 
     public synchronized long totalHits()
