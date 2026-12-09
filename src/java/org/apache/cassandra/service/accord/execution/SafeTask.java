@@ -1318,7 +1318,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 case PREPARED:
                 case WAITING_ON_TXN:
                     Invariants.require(CACHE_QUEUES_ENABLED);
-                    RunnableStatus status = ensureCacheQueued(loaded);
+                    // a load drains non-fifo claims before notifying us, and notifying the waiters ahead of us may meanwhile
+                    // have promoted us to fifo (promoteToFifoExclusive), finding no claim here to move
+                    RunnableStatus status = isCacheQueuedFifo() && !loaded.contains(this) ? loaded.addFifo(this) : ensureCacheQueued(loaded);
                     if (status != NOT_RUNNABLE)
                         addQueuedOptionalKey(loaded, status);
                     // fall-through
@@ -1729,6 +1731,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             AccordCacheEntry<?, ?, ?> entry = movableEntry(safeState);
             if (entry == null)
                 return;
+            // a load may have drained our (non-fifo) claim and not yet notified us (see AccordExecutor.onLoadedExclusive);
+            // onLoadOneExclusive will then place us by our new fifoAt. Only then (a loaded, optional entry; see
+            // movableEntry) may we hold no claim, so only then do we pay for a search of its queue
+            if (entry.isLoaded() && isOptional(entry) && !entry.contains(this))
+                return;
             RunnableStatus status = entry.moveToFifo(this);
             if (entry.isLoaded())
                 onPromotedToFifo(entry, status);
@@ -1751,7 +1758,8 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         if (safeState.isAbandoned())
             return null;
         AccordCacheEntry<?, ?, ?> entry = global(safeState);
-        Invariants.paranoidLinearCost(entry.contains(this));
+        // every such ref holds a claim, except one drained by a load that has not yet notified us (see promoteToFifoExclusive)
+        Invariants.paranoidLinearCost(entry.contains(this) || (entry.isLoaded() && isOptional(entry)));
         return entry;
     }
 
