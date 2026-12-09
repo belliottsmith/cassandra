@@ -1374,9 +1374,10 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         // A key only belongs in the batch sets if we hold a position on it, as NonSyncState.prepareExclusive locks with
         // RELEASE_QUEUE, which requires us to lead the entry. Checked here rather than at the lock to distinguish a key
         // that entered the sets holding nothing from one that held a position and lost it afterwards.
-        if (status != NOT_RUNNABLE && testParanoia(Invariants.Paranoia.LINEAR, Invariants.Paranoia.NONE, LOW))
-            Invariants.require(loaded.contains(this), "%s reports %s on %s but holds no position there (loaded=%s, state=%s)",
-                               description(), status, loaded.key(), loaded.isLoaded(), currentState());
+        // (describe only on failure: description() is costly, and varargs are evaluated eagerly)
+        if (status != NOT_RUNNABLE && testParanoia(Invariants.Paranoia.LINEAR, Invariants.Paranoia.NONE, LOW) && !loaded.contains(this))
+            throw Invariants.illegalState(String.format("%s reports %s on %s but holds no position there (loaded=%s, state=%s)",
+                                                        description(), status, loaded.key(), loaded.isLoaded(), currentState()));
 
         switch (status)
         {
