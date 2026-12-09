@@ -1153,7 +1153,8 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                 while (takeTxnIds && txnIdsTaken < txnIdOrdinals.length)
                 {
                     int t = txnIdOrdinals[txnIdsTaken];
-                    Invariants.require(store.txnIdOwner.compareAndSet(t, NO_TASK, taskId),
+                    Invariants.require(store.txnIdOwner.compareAndSet(t, NO_TASK, taskId)
+                                       || (releaseLapsedHold(store, t) && store.txnIdOwner.compareAndSet(t, NO_TASK, taskId)),
                                        "task %d ran concurrently with task %d, which also declared txnId %d of store %d",
                                        taskId, store.txnIdOwner.get(t), t, store.index);
                     ++txnIdsTaken;
@@ -1184,6 +1185,19 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                 }
                 hasReturned.set(taskId, 1);
             }
+        }
+
+        /**
+         * An INCR task holds the txnIds it declared from its first run to its last (see {@link #body}), but it may complete
+         * without a last run: if every key it had yet to process failed to load, nothing is left to run. Its hold then
+         * lapses as it completes (as its claims on the txnIds' entries do, which is what lets another task run with
+         * them), so a hold by a task that is done is no hold: release it, and return true if we did.
+         */
+        private boolean releaseLapsedHold(Store store, int t)
+        {
+            int owner = store.txnIdOwner.get(t);
+            SafeTask<?> task = owner == NO_TASK ? null : tasks[owner];
+            return task != null && task.isIncremental() && task.isDone() && store.txnIdOwner.compareAndSet(t, owner, NO_TASK);
         }
 
         /**
@@ -1250,13 +1264,35 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                     batchedCount.incrementAndGet(Batched.INCR_LATER_BATCH.ordinal());
                 if (task.isIncrementalFinishing())
                 {
-                    // an incremental task finishes only once it has processed every key it holds; for a range task that
-                    // is task.keys, which the adoption path grows, rather than the mask it declared. Keys inherited as
-                    // already processed from a parent count towards that total without ever entering a batch.
-                    int expected = isRange ? task.keys : Integer.bitCount(declaredMask);
-                    int accounted = Integer.bitCount(done | activeMask);
-                    Invariants.require(accounted == expected,
-                                       "task %d finished having processed %d of %d keys", taskId, accounted, expected);
+                    // an incremental task finishes only once it has processed every key it holds, but for those that
+                    // failed to load (or were found unsafe to read) once it had started: it abandons those, keeping its
+                    // claim (and reference) until it completes, and they never enter a batch (see
+                    // SafeTask#onFailingKeyExclusive). Keys inherited as already processed from a parent also count
+                    // towards that total without ever entering a batch.
+                    int abandoned = 0;
+                    for (int k = 0 ; k < KEYS ; ++k)
+                    {
+                        SafeState<?> ref = task.refs.get(keys[k]);
+                        if (ref != null && ref.isAbandoned())
+                            abandoned |= 1 << k;
+                    }
+                    int accounted = Integer.bitCount(done | activeMask | abandoned);
+                    if (isRange)
+                    {
+                        // for a range task the total is task.keys, which the adoption path grows, rather than the mask it
+                        // declared; and a declared key it neither found nor adopted looks to us like an inherited one,
+                        // so our count of those is only an upper bound
+                        int least = Integer.bitCount(processed | activeMask | abandoned);
+                        Invariants.require(least <= task.keys && task.keys <= accounted,
+                                           "range task %d finished having processed %d (and perhaps inherited %d more) of %d keys",
+                                           taskId, least, accounted - least, task.keys);
+                    }
+                    else
+                    {
+                        int expected = Integer.bitCount(declaredMask);
+                        Invariants.require(accounted == expected,
+                                           "task %d finished having processed %d of %d keys", taskId, accounted, expected);
+                    }
                 }
             }
             else
@@ -1538,15 +1574,16 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                     Invariants.require(runs.get(taskId) == 1, "task %d ran %d times", taskId, runs.get(taskId));
                 }
             }
+            awaitReleased();
+            // (once every task has released: a hold that lapsed with its task, see releaseLapsedHold, is released here)
             for (Store store : stores)
             {
                 for (int i = 0 ; i < KEYS ; ++i)
                     Invariants.require(store.keyOwner.get(i) == NO_TASK, "key %d of store %d is still owned by task %d", i, store.index, store.keyOwner.get(i));
                 for (int i = 0 ; i < TXN_IDS ; ++i)
-                    Invariants.require(store.txnIdOwner.get(i) == NO_TASK, "txnId %d of store %d is still owned by task %d", i, store.index, store.txnIdOwner.get(i));
+                    Invariants.require(store.txnIdOwner.get(i) == NO_TASK || releaseLapsedHold(store, i), "txnId %d of store %d is still owned by task %d", i, store.index, store.txnIdOwner.get(i));
             }
 
-            awaitReleased();
             verifyBatches();
 
             StringBuilder coverage = new StringBuilder("verified " + lastTaskId + " tasks; nested:");
