@@ -57,7 +57,8 @@ public class AccordExecutorSignalLoop extends AbstractLoop
     private Task pendingHead, pendingTail;
     private int pendingCount;
 
-    private boolean shutdown;
+    /** read without our lock by threads about to wait (see LoopTask#awaitWork), and by those polling for ready work */
+    private volatile boolean shutdown;
 
     public AccordExecutorSignalLoop(int executorId, Mode mode, int threads, long spinInterval, long stopCheckInterval, TimeUnit units, IntFunction<String> name, Agent agent)
     {
@@ -227,7 +228,9 @@ public class AccordExecutorSignalLoop extends AbstractLoop
                 if (updateAndEnqueuePendingUntilHasWaitingToRun(0))
                     continue;
 
-                lock.clearLockWork();
+                // once shut down, our lock work stays signalled (see shutdown)
+                if (!shutdown)
+                    lock.clearLockWork();
                 hasDrainedSignal = true;
                 if (!updateAndEnqueuePendingUntilHasWaitingToRun(0))
                 {
@@ -313,6 +316,11 @@ public class AccordExecutorSignalLoop extends AbstractLoop
         {
             while (true)
             {
+                // shutdown wakes only the threads then waiting, so a thread that was busy must not wait thereafter
+                // (it may take the lock, find nothing to do, and wait again, never acquiring a permit)
+                if (shutdown)
+                    throw new ShutdownException();
+
                 if (lock.awaitAsyncOrLock(index))
                 {
                     if (!enterLock(self))
@@ -531,6 +539,10 @@ public class AccordExecutorSignalLoop extends AbstractLoop
         try
         {
             shutdown = true;
+            // we wake only the threads now waiting; one that checked the flag just before we set it may register as
+            // waiting only after we signal, so we also leave lock work signalled (never again cleared): a waiting thread
+            // takes the lock for it, or is woken to take it as the lock is released, and sees the flag
+            lock.signalLockWorkExclusive();
             lock.signalAllRegistered();
         }
         finally
