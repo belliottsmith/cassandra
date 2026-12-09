@@ -115,6 +115,45 @@ public class SignalLockTest
         assertThat(lock.waitingThreadCount()).describedAs("waiter left itself registered as waiting").isZero();
     }
 
+    /** An anonymous owner will not acquire async work on unlock, so a permit is not reserved for it. */
+    @Test
+    public void propagateDoesNotReserveForAnonymousOwner() throws Throwable
+    {
+        SignalLock lock = new SignalLock(2);
+        Waiter waiter = new Waiter(lock, 0);
+        waiter.start();
+        waiter.awaitWaiting();
+
+        lock.lock();
+        assertThat(lock.incrementAsyncWork(false)).isTrue();
+        lock.propagateAsyncWorkSignals(1);
+
+        assertThat(waiter.awaitResult()).describedAs("acquired the lock instead of the permit").isFalse();
+        lock.unlock();
+    }
+
+    /** A registered owner keeps a permit while it holds the lock, and propagates it if it does not take it on unlock. */
+    @Test
+    public void propagateReservesForRegisteredOwner() throws Throwable
+    {
+        SignalLock lock = new SignalLock(2);
+        Waiter waiter = new Waiter(lock, 0);
+        waiter.start();
+        waiter.awaitWaiting();
+
+        lock.register(1, Thread.currentThread());
+        assertThat(lock.tryLock(1)).isTrue();
+        assertThat(lock.incrementAsyncWork(false)).isTrue();
+        lock.propagateAsyncWorkSignals(1);
+        Thread.sleep(100);
+        assertThat(waiter.thread.isAlive()).describedAs("the owner's permit was propagated to the waiter").isTrue();
+        assertThat(lock.asyncSignalCount()).isEqualTo(1);
+
+        lock.unlock();
+        assertThat(waiter.awaitResult()).describedAs("acquired the lock instead of the permit").isFalse();
+        assertThat(lock.asyncSignalCount()).describedAs("permit was not consumed").isZero();
+    }
+
     /** unlockAll must release however many times we have acquired the lock, so that another thread may take it. */
     @Test
     public void ensureNotOwnerReleasesReentrantHold() throws Throwable

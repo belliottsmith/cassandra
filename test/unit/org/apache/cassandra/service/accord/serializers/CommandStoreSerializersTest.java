@@ -28,10 +28,13 @@ import accord.local.AbstractDurableBeforeTest.DurableBeforeLinear;
 import accord.local.CommandStores;
 import accord.local.DurableBefore;
 import accord.local.MaxConflicts;
+import accord.local.MaxDecidedRX;
 import accord.local.Node;
 import accord.local.RedundantBefore;
 import accord.primitives.Ranges;
+import accord.primitives.Routable.Domain;
 import accord.primitives.Timestamp;
+import accord.primitives.Txn.Kind;
 import accord.primitives.TxnId;
 import accord.utils.AccordGens;
 import accord.utils.Gen;
@@ -41,6 +44,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.io.Serializers;
 import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -129,6 +133,20 @@ public class CommandStoreSerializersTest
         {
             DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         }
+    }
+
+    @Test
+    public void maxDecidedRX() throws IOException
+    {
+        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
+        TableId table = TableId.fromLong(1);
+        TokenRange first = TokenRange.create(new TokenKey(table, new LongToken(0)), new TokenKey(table, new LongToken(100)));
+        TokenRange second = TokenRange.create(new TokenKey(table, new LongToken(300)), new TokenKey(table, new LongToken(400)));
+        TxnId id1 = new TxnId(1, 10, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(1));
+        TxnId id2 = new TxnId(1, 20, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(2));
+        MaxDecidedRX maxDecidedRX = MaxDecidedRX.EMPTY.update(Ranges.of(first, second), id1).update(Ranges.of(second), id2);
+        Assert.assertTrue(maxDecidedRX.size() > 1);
+        Serializers.testSerde(new DataOutputBuffer(), CommandStoreSerializers.maxDecidedRX, maxDecidedRX);
     }
 
     private static byte[] filled(int length, byte value)

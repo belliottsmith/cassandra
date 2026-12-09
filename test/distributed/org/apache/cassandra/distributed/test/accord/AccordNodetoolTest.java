@@ -51,7 +51,7 @@ public class AccordNodetoolTest extends TestBaseImpl
             cluster.get(1).nodetoolResult("accord", "mark_stale", "1").asserts().failure().errorContains("it already is");
 
             // Reject the operation if marking the node stale brings us below a quorum of non-stale nodes:
-            cluster.get(1).nodetoolResult("accord", "mark_stale", "2").asserts().failure().errorContains("that would leave fewer than a quorum");
+            cluster.get(1).nodetoolResult("accord", "mark_stale", "2").asserts().failure().errorContains("failures tolerated by ranges");
 
             // Reject the operation if the target node doesn't exist:
             cluster.get(1).nodetoolResult("accord", "mark_stale", "4").asserts().failure().errorContains("not present in the directory");
@@ -70,7 +70,7 @@ public class AccordNodetoolTest extends TestBaseImpl
         try (Cluster cluster = init(builder().withNodes(5).withConfig((config) -> config.with(Feature.NETWORK, Feature.GOSSIP)).start()))
         {
             // Reject the operation if marking the node stale brings us below a quorum of non-stale nodes:
-            cluster.get(1).nodetoolResult("accord", "mark_stale", "1", "2", "3").asserts().failure().errorContains("that would leave fewer than a quorum");
+            cluster.get(1).nodetoolResult("accord", "mark_stale", "1", "2", "3").asserts().failure().errorContains("failures tolerated by ranges");
 
             cluster.get(1).nodetoolResult("accord", "mark_stale", "1", "2").asserts().success();
             cluster.get(1).runOnInstance(() -> assertEquals(ImmutableSet.of(new Node.Id(1), new Node.Id(2)), ClusterMetadata.current().accordNodeInfos.stale()));

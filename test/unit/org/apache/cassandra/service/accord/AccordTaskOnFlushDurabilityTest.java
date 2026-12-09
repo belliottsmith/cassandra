@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -200,7 +201,7 @@ public class AccordTaskOnFlushDurabilityTest
         return journal;
     }
 
-    private static AccordCommandStore newCommandStore(DeferringJournal journal)
+    private static AccordCommandStore newCommandStore(AccordJournal journal)
     {
         AccordCommandStore store = AccordTestUtils.createAccordCommandStore(clock::incrementAndGet, "ks", "tbl");
         try
@@ -239,6 +240,22 @@ public class AccordTaskOnFlushDurabilityTest
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (!journal.hasUnflushedWrites() && !replied.isDone() && System.nanoTime() < deadline)
             Thread.sleep(1);
+    }
+
+    /** A store that has written nothing has nothing to await, even before the journal has first fsynced. */
+    @Test
+    public void storeWithoutWritesIsDurable()
+    {
+        AccordConfig.JournalConfig spec = new AccordConfig.JournalConfig();
+        spec.flushPeriod = new DurationSpec.IntSecondsBound(1);
+        spec.flushMode = Params.FlushMode.BATCH;
+        AccordJournal journal = new AccordJournal(spec); // not started, so never fsyncs
+        AccordCommandStore store = newCommandStore(journal);
+
+        Assert.assertTrue("a store that has written nothing should be durable", journal.isDurable(store));
+        AtomicBoolean ran = new AtomicBoolean();
+        journal.onDurable(store, () -> ran.set(true));
+        Assert.assertTrue("onDurable should run inline for a store that has written nothing", ran.get());
     }
 
     /**

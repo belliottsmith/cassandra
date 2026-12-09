@@ -24,6 +24,7 @@ import com.google.common.primitives.Longs;
 // TODO: make this available in the accord table as an ID
 public class RecordPointer implements Comparable<RecordPointer>
 {
+    // no record; compare by identity, as it is not necessarily durable by segments.isDurable
     public static final RecordPointer NONE = new RecordPointer(0, 0, 0);
 
     public final long segment; // unique segment id

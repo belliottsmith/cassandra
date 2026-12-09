@@ -430,14 +430,14 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
     public boolean isDurable(CommandStore store)
     {
         RecordPointer pointer = latestJournalWrite(store);
-        return pointer == null || segments.isDurable(pointer);
+        return pointer == RecordPointer.NONE || segments.isDurable(pointer);
     }
 
     @Override
     public void onDurable(CommandStore store, Runnable onDurable)
     {
         RecordPointer pointer = latestJournalWrite(store);
-        if (pointer == null) onDurable.run();
+        if (pointer == RecordPointer.NONE) onDurable.run();
         else segments.onDurable(pointer, onDurable); // runs inline if already durable
     }
 

@@ -229,6 +229,7 @@ public final class AccordCommandStore extends CommandStore
 
     public volatile String loggingId;
     public final Journal journal;
+    // the latest journal record written by this store, or NONE; accessed only by this store's (exclusive) executor
     private RecordPointer latestJournalWrite = RecordPointer.NONE;
     private final AccordExecutor sharedExecutor;
     private final ExclusiveExecutor exclusiveExecutor;
