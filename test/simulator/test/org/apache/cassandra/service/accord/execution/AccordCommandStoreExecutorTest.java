@@ -178,6 +178,16 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
         }
     }
 
+    private static boolean isInconsistent(Throwable t)
+    {
+        for (Throwable cur = t ; cur != null ; cur = cur.getCause())
+        {
+            if (cur instanceof InconsistentEntryException)
+                return true;
+        }
+        return false;
+    }
+
     private static boolean isExpectedFailure(Throwable t)
     {
         for (Throwable cur = t ; cur != null ; cur = cur.getCause())
@@ -186,6 +196,10 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                 return true;
             // a task whose parent failed is cancelled, which is expected once we inject failures
             if (cur instanceof CancellationException)
+                return true;
+            // a task that needs a key a failed ATOMIC task marked unsafe to read (which only a failure we inject causes
+            // here) is failed with this, until the restart that this test never performs (see Harness#isPoisoned)
+            if (cur instanceof InconsistentEntryException)
                 return true;
         }
         return false;
@@ -201,6 +215,8 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
     /** submissions per round, including the nested ones */
     private static final int MAX_TASKS = SUBMIT_THREADS * OUTER_LOOP * INNER_LOOP * (1 + MAX_BATCH_CHILDREN);
     private static final int NO_TASK = -1;
+    /** the values of Harness#failedTasks: failed by a failure we inject (or a cancellation), or by a key marked unsafe to read */
+    private static final int FAILED_EXPECTED = 1, FAILED_INCONSISTENT = 2;
     private static final int[] NO_ORDINALS = new int[0];
 
     @Test
@@ -862,7 +878,7 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                 // only an injected load failure, or the cancellation of a task whose parent failed, may fail a task
                 if (isExpectedFailure(fail))
                 {
-                    failedTasks.set(taskId, 1);
+                    failedTasks.set(taskId, isInconsistent(fail) ? FAILED_INCONSISTENT : FAILED_EXPECTED);
                     failedTaskCount.incrementAndGet();
                 }
                 else
@@ -950,6 +966,7 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
 
                 StringBuilder detail = new StringBuilder(entry).append(" was modified but never saved");
                 detail.append("; saveCount=").append(saveCount.get()).append(" saved=").append(saved.size()).append(" modified=").append(modified.size());
+                boolean retained = false;
                 for (Store store : stores)
                 {
                     try (AccordCommandStore.ExclusiveCaches caches = store.store.lockCaches())
@@ -957,11 +974,15 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                         for (AccordCacheEntry<?, ?, ?> cached : caches.commandsForKeys())
                         {
                             if (entry.equals(store.store.id() + ":" + cached.key()))
+                            {
                                 detail.append("; still cached as ").append(cached);
+                                // retained, unsaved, by the task that marked it unsafe to read (see isPoisoned)
+                                retained |= cached.isUnsafeToRead();
+                            }
                         }
                     }
                 }
-                Invariants.require(false, "%s", detail);
+                Invariants.require(retained, "%s", detail);
             }
             System.out.println("saved " + saveCount.get() + " times for " + modified.size() + " modified entries");
         }
@@ -973,10 +994,44 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             {
                 try (AccordCommandStore.ExclusiveCaches caches = store.store.lockCaches())
                 {
+                    // an entry marked unsafe to read is retained by the task that marked it (see isPoisoned)
                     for (AccordCacheEntry<?, ?, ?> entry : caches.commandsForKeys())
-                        return "store " + store.index + " still caches " + entry;
+                        if (!entry.isUnsafeToRead()) return "store " + store.index + " still caches " + entry;
                     for (AccordCacheEntry<?, ?, ?> entry : caches.commands())
-                        return "store " + store.index + " still caches " + entry;
+                        if (!entry.isUnsafeToRead()) return "store " + store.index + " still caches " + entry;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Whether the entry of {@code key} (a RoutingKey or TxnId) is marked unsafe to read. A task whose ATOMIC update
+         * failed part-way (here only by a failure we inject: a key that failed to load once it had started) marks the
+         * entries it did not reach so, and retains them with its claim, so that no later task reads a state the update
+         * did not reach (see SafeTask#onFailingKeyExclusive): every task that needs them is failed, and they are never
+         * evicted, until a restart replays the update.
+         */
+        private boolean isPoisoned(Store store, Object key)
+        {
+            try (AccordCommandStore.ExclusiveCaches caches = store.store.lockCaches())
+            {
+                AccordCacheEntry<?, ?, ?> entry = key instanceof TxnId ? caches.commands().getUnsafe((TxnId) key)
+                                                                       : caches.commandsForKeys().getUnsafe((RoutingKey) key);
+                return entry != null && entry.isUnsafeToRead();
+            }
+        }
+
+        /** any entry marked unsafe to read (see isPoisoned) */
+        private String poisonedExclusive()
+        {
+            for (Store store : stores)
+            {
+                try (AccordCommandStore.ExclusiveCaches caches = store.store.lockCaches())
+                {
+                    for (AccordCacheEntry<?, ?, ?> entry : caches.commandsForKeys())
+                        if (entry.isUnsafeToRead()) return "store " + store.index + " marked " + entry;
+                    for (AccordCacheEntry<?, ?, ?> entry : caches.commands())
+                        if (entry.isUnsafeToRead()) return "store " + store.index + " marked " + entry;
                 }
             }
             return null;
@@ -1004,12 +1059,21 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             tasks = new SafeTask<?>[MAX_TASKS];
             batches = new CopyOnWriteArrayList<>();
 
+            // a key (or txnId) that a failed ATOMIC task marked unsafe to read stays so, retained by that task: by
+            // design, until a restart (that this test does not perform) replays it, so a task that needs it still fails
+            boolean[] mayBeInconsistent = new boolean[MAX_TASKS];
             for (Store store : stores)
             {
                 for (int k = 0 ; k < KEYS ; ++k)
+                {
+                    mayBeInconsistent[nextTaskId.get()] = isPoisoned(store, keys[k]);
                     submitOne(store, null, null, null, false, LoadKeys.SYNC, new int[]{ k }, NO_ORDINALS, 0f, null);
+                }
                 for (int t = 0 ; t < TXN_IDS ; ++t)
+                {
+                    mayBeInconsistent[nextTaskId.get()] = isPoisoned(store, keys[0]) || isPoisoned(store, txnIds[t]);
                     submitOne(store, null, null, null, false, LoadKeys.SYNC, new int[]{ 0 }, new int[]{ t }, 0f, null);
+                }
             }
 
             awaitOutstanding();
@@ -1019,6 +1083,8 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             for (int taskId = 0 ; taskId < lastTaskId ; ++taskId)
             {
                 Invariants.require(notifications.get(taskId) == 1, "task %d was notified %d times", taskId, notifications.get(taskId));
+                if (failedTasks.get(taskId) == FAILED_INCONSISTENT && mayBeInconsistent[taskId])
+                    continue;
                 Invariants.require(failedTasks.get(taskId) == 0, "task %d failed after we stopped failing loads", taskId);
                 Invariants.require(hasReturned.get(taskId) == 1, "task %d did not run", taskId);
             }
@@ -1560,6 +1626,12 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
         {
             Invariants.require(failures.isEmpty(), "%s", failures);
             Invariants.require(RecordingAgent.exceptions.isEmpty(), "%s", RecordingAgent.exceptions);
+            String poisoned = poisonedExclusive();
+            for (int taskId = 0, lastTaskId = nextTaskId.get() ; taskId < lastTaskId ; ++taskId)
+                Invariants.require(failedTasks.get(taskId) != FAILED_INCONSISTENT || poisoned != null,
+                                   "task %d was failed as inconsistent, but no entry is marked unsafe to read", taskId);
+            if (poisoned != null)
+                System.out.println("poisoned (by design, until a restart): " + poisoned);
 
             int lastTaskId = nextTaskId.get();
             for (int taskId = 0 ; taskId < lastTaskId ; ++taskId)
@@ -1781,14 +1853,15 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             {
                 try (AccordCommandStore.ExclusiveCaches caches = store.store.lockCaches())
                 {
+                    // an entry marked unsafe to read is retained by the task that marked it (see isPoisoned)
                     for (AccordCacheEntry<?, ?, ?> entry : caches.commands())
                     {
-                        if (entry.references() != 0)
+                        if (entry.references() != 0 && !entry.isUnsafeToRead())
                             return entry + " of store " + store.index + " is still referenced";
                     }
                     for (AccordCacheEntry<?, ?, ?> entry : caches.commandsForKeys())
                     {
-                        if (entry.references() != 0)
+                        if (entry.references() != 0 && !entry.isUnsafeToRead())
                             return entry + " of store " + store.index + " is still referenced";
                     }
                 }
