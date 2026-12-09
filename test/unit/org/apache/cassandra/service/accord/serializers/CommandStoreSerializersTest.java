@@ -28,16 +28,10 @@ import accord.local.AbstractDurableBeforeTest.DurableBeforeLinear;
 import accord.local.CommandStores;
 import accord.local.DurableBefore;
 import accord.local.MaxConflicts;
-import accord.local.MaxDecidedRX;
 import accord.local.Node;
 import accord.local.RedundantBefore;
-import accord.local.RedundantStatus;
 import accord.primitives.Ranges;
-import accord.primitives.Routable;
-import accord.primitives.Routable.Domain;
 import accord.primitives.Timestamp;
-import accord.primitives.Txn;
-import accord.primitives.Txn.Kind;
 import accord.primitives.TxnId;
 import accord.utils.AccordGens;
 import accord.utils.Gen;
@@ -135,72 +129,6 @@ public class CommandStoreSerializersTest
         {
             DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         }
-    }
-
-    @Test
-    public void maxDecidedRX() throws IOException
-    {
-        Serializers.testSerde(new DataOutputBuffer(), CommandStoreSerializers.maxDecidedRX, maxDecidedRXWithAppliedAtQuorum());
-    }
-
-    /**
-     * Save points written before {@link MaxDecidedRX.DecidedRX#appliedAtQuorum} was introduced do not set the flag,
-     * and are read with no bound
-     */
-    @Test
-    public void maxDecidedRXWithoutAppliedAtQuorum() throws IOException
-    {
-        MaxDecidedRX withAppliedAtQuorum = maxDecidedRXWithAppliedAtQuorum();
-        try (DataOutputBuffer out = new DataOutputBuffer())
-        {
-            out.writeUnsignedVInt32(1); // REDUCING_ARRAY_MODE, and no other flags
-            out.writeUnsignedVInt32(withAppliedAtQuorum.size());
-            for (int i = 0 ; i < withAppliedAtQuorum.size() ; ++i)
-            {
-                KeySerializers.routingKey.serialize(withAppliedAtQuorum.startAt(i), out);
-                MaxDecidedRX.DecidedRX value = withAppliedAtQuorum.valueAt(i);
-                if (value == null)
-                {
-                    CommandSerializers.txnId.serialize(null, out);
-                }
-                else
-                {
-                    CommandSerializers.txnId.serialize(value.any, out);
-                    CommandSerializers.txnId.serialize(value.hlcBound, out);
-                }
-            }
-            KeySerializers.routingKey.serialize(withAppliedAtQuorum.startAt(withAppliedAtQuorum.size()), out);
-
-            MaxDecidedRX read = CommandStoreSerializers.maxDecidedRX.deserialize(new DataInputBuffer(out.unsafeGetBufferAndFlip(), false));
-            Assert.assertEquals(withAppliedAtQuorum.size(), read.size());
-            for (int i = 0 ; i < read.size() ; ++i)
-            {
-                Assert.assertEquals(withAppliedAtQuorum.startAt(i), read.startAt(i));
-                MaxDecidedRX.DecidedRX expect = withAppliedAtQuorum.valueAt(i), actual = read.valueAt(i);
-                Assert.assertEquals(expect == null, actual == null);
-                if (expect == null)
-                    continue;
-                Assert.assertEquals(expect.any, actual.any);
-                Assert.assertEquals(expect.hlcBound, actual.hlcBound);
-                Assert.assertEquals(TxnId.NONE, actual.appliedAtQuorum);
-            }
-        }
-    }
-
-    private static MaxDecidedRX maxDecidedRXWithAppliedAtQuorum()
-    {
-        // other tests may have left a different partitioner set
-        DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
-        TableId table = TableId.fromLong(1);
-        TokenRange decided = TokenRange.create(new TokenKey(table, new Murmur3Partitioner.LongToken(0)), new TokenKey(table, new Murmur3Partitioner.LongToken(100)));
-        TokenRange applied = TokenRange.create(new TokenKey(table, new Murmur3Partitioner.LongToken(50)), new TokenKey(table, new Murmur3Partitioner.LongToken(200)));
-        TokenRange gap = TokenRange.create(new TokenKey(table, new Murmur3Partitioner.LongToken(300)), new TokenKey(table, new Murmur3Partitioner.LongToken(400)));
-        TxnId decidedId = new TxnId(1, 10, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(1));
-        TxnId appliedId = new TxnId(1, 20, Kind.ExclusiveSyncPoint, Domain.Range, new Node.Id(1));
-        MaxDecidedRX result = MaxDecidedRX.EMPTY.update(Ranges.of(decided, gap), decidedId)
-                                                .withAppliedAtQuorum(RedundantBefore.create(Ranges.of(applied), appliedId, RedundantStatus.SomeStatus.QUORUM_APPLIED_ONLY));
-        Assert.assertEquals(appliedId, result.get(new TokenKey(table, new Murmur3Partitioner.LongToken(150))).appliedAtQuorum);
-        return result;
     }
 
     private static byte[] filled(int length, byte value)

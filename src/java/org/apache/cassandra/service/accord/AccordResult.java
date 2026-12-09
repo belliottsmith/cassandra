@@ -37,7 +37,7 @@ import accord.coordinate.Timeout;
 import accord.primitives.Seekable;
 import accord.primitives.Seekables;
 import accord.primitives.TxnId;
-import accord.topology.TopologyMismatch;
+import accord.topology.TopologyIncompatible;
 import accord.utils.UnhandledEnum;
 
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -177,7 +177,7 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             if (txnId != null && txnId.isSyncPoint())
                 AccordAgent.onFailedBarrier(txnId, fail);
         }
-        else if (isTxnRequest && fail instanceof TopologyMismatch)
+        else if (isTxnRequest && fail instanceof TopologyIncompatible)
         {
             // Excluding bugs topology mismatch can occur because a table was dropped in between creating the txn
             // and executing it.
