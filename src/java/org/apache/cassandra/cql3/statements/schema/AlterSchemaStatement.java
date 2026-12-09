@@ -69,6 +69,7 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     private String cql;
     public static final long NO_EXECUTION_TIMESTAMP = -1;
     private long executionTimestamp = NO_EXECUTION_TIMESTAMP;
+    private boolean executing;
 
     protected AlterSchemaStatement(String keyspaceName)
     {
@@ -95,6 +96,7 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     @Override
     public void enterExecution()
     {
+        executing = true;
         ClientWarn.instance.pauseCapture();
         ClientState localState = state;
         if (localState != null)
@@ -104,10 +106,21 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     @Override
     public void exitExecution()
     {
+        executing = false;
         ClientWarn.instance.resumeCapture();
         ClientState localState = state;
         if (localState != null)
             localState.resumeGuardrails();
+    }
+
+    /**
+     * Whether we are applied as an entry of the metadata log (including when committing or replaying it), rather than
+     * by the coordinator's dry run in {@link #execute(QueryState)}. Validation that must not reject an entry already
+     * in the log, e.g. one committed before the validation was introduced, should only be performed if not.
+     */
+    boolean isExecuting()
+    {
+        return executing;
     }
 
     // TODO: validation should be performed during application
