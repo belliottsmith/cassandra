@@ -976,10 +976,12 @@ public abstract class Task extends IntrusiveHeapNode implements Cancellable, Deb
     }
 
     // supersedes the declared sequence for cache queue placement, in whichever order they're called; but does not
-    // otherwise modify it, so e.g. isAtomic() and isUnsequenced() continue to report the declared sequence
+    // otherwise modify it, so e.g. isAtomic() and isUnsequenced() continue to report the declared sequence. Nor does it
+    // imply isCacheQueued(), which holds only once all our claims are placed (see setCacheQueuedExclusive): a task marked
+    // fifo at preSetup (an ATOMIC consequence) places its claims only as it is set up, which may fail part-way
     final void setCacheQueuedFifoExclusive()
     {
-        info |= CACHE_QUEUED_FIFO_BIT | VALIDATE_CACHE_QUEUED_BIT;
+        info |= CACHE_QUEUED_FIFO_BIT;
     }
 
     final void setCacheQueuedExclusive()
