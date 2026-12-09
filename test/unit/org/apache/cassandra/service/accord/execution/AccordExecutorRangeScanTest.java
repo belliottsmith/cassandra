@@ -221,6 +221,107 @@ public class AccordExecutorRangeScanTest
         }
     }
 
+    /**
+     * A range task whose scan finds a key it cannot set up (here one whose load failed while a running batched task held
+     * it, so that it is still FAILED_TO_LOAD) must fail, as a task does whose first setup fails: setup throws as the scan
+     * completes, and that exception had escaped to the scan's delivery, leaving the task SCANNING_RANGES for ever.
+     */
+    @Test
+    public void scanFindingFailedKeyFailsTaskTest() throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        TokenKey[] sorted = new TokenKey[3];
+        for (int i = 0 ; i < 3 ; ++i)
+            sorted[i] = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(i)));
+        java.util.Arrays.sort(sorted);
+        TokenKey failing = sorted[1], ready = sorted[2];
+        Ranges range = Ranges.of(TokenRange.create(sorted[0], failing)); // (sorted[0], failing]: just the failing key
+
+        Condition scanStarted = Condition.newOneTimeCondition(), releaseScan = Condition.newOneTimeCondition();
+        Condition loading = Condition.newOneTimeCondition(), releaseLoad = Condition.newOneTimeCondition();
+        Condition running = Condition.newOneTimeCondition(), releaseHolder = Condition.newOneTimeCondition();
+        Condition scanDone = Condition.newOneTimeCondition(), holderDone = Condition.newOneTimeCondition();
+        AtomicReference<Throwable> scanFailure = new AtomicReference<>();
+        // threads for the blocked scan, the blocked load, the holder and the deliveries
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 4, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, new TestAgent());
+        AccordCommandStore.unsafeOverrideRangeIndexFactory = cs -> new ControllableRangeIndex(cs, primaryTxnId -> {
+            scanStarted.signal();
+            releaseScan.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            return ControllableRangeIndex.Outcome.NOTHING;
+        }).discover(failing);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, k) -> {
+            if (failing.equals(k))
+            {
+                // fail once the holder is running with its other key, so that it holds this one as the load fails
+                loading.signal();
+                releaseLoad.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                throw new RuntimeException("injected load failure for " + k);
+            }
+            return null;
+        }));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+        try
+        {
+            ExecutionContext scanning = ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, range,
+                                                                    LoadKeys.SYNC, FindKeys.CONFLICTS, "scanning");
+            store.execute(scanning, (Consumer<? super SafeCommandStore>) ignore -> {},
+                          (success, fail) -> { scanFailure.set(fail); scanDone.signal(); });
+            assertTrue("the scan never started", scanStarted.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+            // a non-ATOMIC INCR task (so nothing is marked), run over batches of one key, holding both while it runs
+            ExecutionContext batched = AccordExecutionTestUtils.idempotent(
+                ExecutionContext.contextFor(TxnId.fromValues(1, 1, 0, new Id(1)), null, RoutingKeys.of(ready, failing),
+                                            LoadKeys.INCR, FindKeys.CONFLICTS, "holder"));
+            ExecutionContext holder = new ExecutionContext.Wrapped()
+            {
+                @Override public ExecutionContext.ExecutionSequence executionSequence() { return ExecutionContext.ExecutionSequence.BY_PRIORITY; }
+                @Override public ExecutionContext wrapped() { return batched; }
+            };
+            store.execute(holder, (Consumer<? super SafeCommandStore>) ignore -> {
+                running.signal();
+                releaseHolder.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }, (success, fail) -> holderDone.signal());
+            assertTrue("the failing key never started loading", loading.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the holder never ran", running.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            releaseLoad.signal();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+            while (true)
+            {
+                AtomicReference<Boolean> failed = new AtomicReference<>(false);
+                executor.executeDirectlyWithLock(() -> {
+                    AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(failing);
+                    failed.set(entry != null && entry.is(AccordCacheEntry.Status.FAILED_TO_LOAD) && entry.references() > 0);
+                });
+                if (failed.get()) break;
+                assertTrue("the failing key's load never failed while held", System.nanoTime() < deadline);
+                Thread.sleep(1);
+            }
+
+            // the scan is delivered by whoever next holds the store's lock (its runner may be busy running the holder)
+            releaseScan.signal();
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!scanDone.await(10, TimeUnit.MILLISECONDS) && System.nanoTime() < deadline)
+                executor.executeDirectlyWithLock(() -> {});
+            assertTrue("the range task was never notified: it waits SCANNING_RANGES for ever", scanDone.await(1, TimeUnit.MILLISECONDS));
+            assertNotNull("the range task cannot have run without the key it found", scanFailure.get());
+            releaseHolder.signal();
+            assertTrue("the holder never completed", holderDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            releaseScan.signal();
+            releaseLoad.signal();
+            releaseHolder.signal();
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
     private static boolean hasCause(Throwable t, Class<? extends Throwable> type)
     {
         for (Throwable cur = t ; cur != null ; cur = cur.getCause())
