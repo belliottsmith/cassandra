@@ -163,12 +163,15 @@ public class AccordExecutorSimple extends AccordExecutor
     public void shutdown()
     {
         executor.shutdown();
+        removeMetricShards();
     }
 
     @Override
     public Object shutdownNow()
     {
-        return executor.shutdownNow();
+        Object result = executor.shutdownNow();
+        removeMetricShards();
+        return result;
     }
 
     @Override

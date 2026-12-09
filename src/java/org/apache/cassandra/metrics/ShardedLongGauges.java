@@ -107,6 +107,12 @@ public class ShardedLongGauges<S>
         shards.add(new LongGaugeShard<>(guardedBy, shard));
     }
 
+    /** remove (each shard registered for) {@code shard}, e.g. as it shuts down, so that we no longer keep it reachable */
+    public synchronized void removeShard(S shard)
+    {
+        shards.removeIf(s -> s.shard == shard);
+    }
+
     public synchronized ShardedLongGauge newGauge(ToLongFunction<S> compute, LongBinaryOperator reduce)
     {
         ShardedLongGauge gauge = new ShardedLongGauge(gauges.size(), compute, reduce);
@@ -128,12 +134,12 @@ public class ShardedLongGauges<S>
             return new long[0];
 
         long[] snapshot = new long[gauges.size()];
-        if (shards.isEmpty())
-            return snapshot;
-
-        shards.get(0).init(snapshot, gauges);
-        for (int i = 1; i < shards.size() ; ++i)
-            shards.get(i).update(snapshot, gauges);
+        if (!shards.isEmpty())
+        {
+            shards.get(0).init(snapshot, gauges);
+            for (int i = 1; i < shards.size() ; ++i)
+                shards.get(i).update(snapshot, gauges);
+        }
         this.snapshot = snapshot;
         this.snapshotAt = now;
         return this.snapshot;

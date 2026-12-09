@@ -25,6 +25,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -262,6 +263,7 @@ public abstract class AccordExecutor implements CacheSize, LoadExecutor<SafeTask
         this.elapsedWaitingToRun = AccordExecutorMetrics.INSTANCE.elapsedWaitingToRun.forShard(histogramsShard);
         this.elapsedRunning = AccordExecutorMetrics.INSTANCE.elapsedRunning.forShard(histogramsShard);
         this.elapsed = AccordExecutorMetrics.INSTANCE.elapsed.forShard(histogramsShard);
+        AccordExecutorMetrics.INSTANCE.gauges.newShard(new ReentrantLock(), this); // (our gauges are read racily: see unsafe*)
         this.keys = AccordExecutorMetrics.INSTANCE.keys.forShard(histogramsShard);
         this.replicaMetrics = new AccordReplicaMetrics.Shard(histogramsShard);
     }
@@ -738,6 +740,12 @@ public abstract class AccordExecutor implements CacheSize, LoadExecutor<SafeTask
     public long weightedSize()
     {
         return cache.weightedSize();
+    }
+
+    /** as we shut down: remove our shard of the executor gauges, which would keep us reachable (and counted) */
+    final void removeMetricShards()
+    {
+        AccordExecutorMetrics.INSTANCE.gauges.removeShard(this);
     }
 
     public int unsafePreparingToRunCount()

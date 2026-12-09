@@ -331,5 +331,6 @@ abstract class AbstractLockLoop extends AbstractLoop
     {
         shutdown = true;
         notifyWork();
+        removeMetricShards();
     }
 }

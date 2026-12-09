@@ -549,6 +549,7 @@ public class AccordExecutorSignalLoop extends AbstractLoop
         {
             lock.unlock();
         }
+        removeMetricShards();
     }
 
     @Override
