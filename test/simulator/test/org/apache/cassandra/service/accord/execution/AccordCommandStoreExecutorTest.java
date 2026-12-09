@@ -384,6 +384,11 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
         int taskId = NO_TASK;
         /** the order in which this child ran, relative to its siblings */
         volatile int runIndex = NO_TASK;
+        /** whether this child held fifo claims when it first ran (i.e. it was promoted, if prioritised), and its fifoAt */
+        volatile boolean ranFifo;
+        volatile long ranFifoAt;
+        /** the executor's uniqueCreatedAt as this child first ran: a promotion (fifoAt) no later happened before it ran */
+        volatile long runStamp;
 
         Child(ExecutionSequence sequence, ExecutionKind kind, LoadKeys loadKeys, LoadKeys runAs, int[] keyOrdinals, int[] txnIdOrdinals, int submitIndex)
         {
@@ -418,7 +423,7 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
         public String toString()
         {
             return "task " + taskId + " (" + sequence + ' ' + kind + ' ' + loadKeys + (runAs == loadKeys ? "" : "->" + runAs)
-                   + " keys=" + Arrays.toString(keyOrdinals) + " txnIds=" + Arrays.toString(txnIdOrdinals) + " submitted " + submitIndex + " ran " + runIndex + ')';
+                   + " keys=" + Arrays.toString(keyOrdinals) + " txnIds=" + Arrays.toString(txnIdOrdinals) + " submitted " + submitIndex + " ran " + runIndex + (ranFifo ? " fifoAt " + ranFifoAt : "") + ')';
         }
     }
 
@@ -816,7 +821,12 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                                                  body(store, taskId, child.keyOrdinals, child.txnIdOrdinals, safeStore, sleepChance, (task, runKeysIgnored) -> {
                                                      // a batched child runs more than once; its order is its first run
                                                      if (child.runIndex == NO_TASK)
+                                                     {
+                                                         child.ranFifo = task.isCacheQueuedFifo();
+                                                         child.ranFifoAt = task.fifoAt;
+                                                         child.runStamp = task.executor().uniqueCreatedAt.get();
                                                          child.runIndex = batch.runOrder.getAndIncrement();
+                                                     }
                                                      Invariants.require(hasReturned.get(batch.parentTaskId) == 1,
                                                                         "%s ran before its parent task %d returned", child, batch.parentTaskId);
                                                      Invariants.require(task.position == batch.parentPosition,
@@ -1549,8 +1559,9 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             for (Ordering ordering : Ordering.values())
             {
                 coverage.append(' ').append(ordering).append('=').append(orderingCount.get(ordering.ordinal()));
-                // nothing to require with the queues off: no task takes a position, so no ordering is imposed
-                Invariants.require(!AccordExecutor.CACHE_QUEUES_ENABLED || orderingCount.get(ordering.ordinal()) > 0,
+                // nothing to require with the queues off: no task takes a position, so no ordering is imposed; and two
+                // promoted siblings are too rare (a handful per run) to require in every run
+                Invariants.require(!AccordExecutor.CACHE_QUEUES_ENABLED || ordering == Ordering.PROMOTED_FIFO || orderingCount.get(ordering.ordinal()) > 0,
                                    "no %s ordering constraints were verified", ordering);
             }
             // The unconstrained case: an atomic child overtaking an already-placed prioritised sibling. Sibling order is
@@ -1636,8 +1647,19 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                             ordering = Ordering.ATOMIC_FIFO;
                             first = a.submitIndex < b.submitIndex ? a : b;
                         }
+                        else if (a.ranFifo && b.ranFifo)
+                        {
+                            ordering = Ordering.PROMOTED_FIFO;
+                            first = a.ranFifoAt < b.ranFifoAt ? a : b;
+                        }
+                        else if (a.ranFifo != b.ranFifo && (a.ranFifo ? a.ranFifoAt <= b.runStamp : b.ranFifoAt <= a.runStamp))
+                        {
+                            ordering = Ordering.PROMOTED_BEFORE_PRIORITY;
+                            first = a.ranFifo ? a : b;
+                        }
                         else
                         {
+                            // (or one was promoted only after the other ran: until then, both were queued by priority)
                             ordering = Ordering.PRIORITY_BY_KIND;
                             first = a.kind.compareTo(b.kind) < 0 ? a : b;
                         }
@@ -1774,8 +1796,15 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
         ATOMIC_BEFORE_PRIORITY,
         /** atomic siblings run in submission order */
         ATOMIC_FIFO,
-        /** prioritised siblings with equal positions run in execution kind order */
-        PRIORITY_BY_KIND
+        /** prioritised siblings with equal positions, both run by priority (or one promoted only after the other ran), run in execution kind order */
+        PRIORITY_BY_KIND,
+        /**
+         * Fifo promotion (d9e1d563a10) moves a waiting prioritised claim to fifo, with a fresh fifoAt, ahead of the
+         * entry's prioritised claims: prioritised siblings that were both promoted run in fifoAt order, not kind order.
+         */
+        PROMOTED_FIFO,
+        /** a prioritised sibling promoted to fifo before its sibling ran by priority runs first */
+        PROMOTED_BEFORE_PRIORITY
     }
 
     private static final ExecutionSequence[] SEQUENCES = ExecutionSequence.values();
