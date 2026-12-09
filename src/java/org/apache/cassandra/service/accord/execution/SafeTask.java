@@ -178,7 +178,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
     static class OptionalState
     {
         Object extraTxnId;
-        ArrayList<SafeState<?>> retry; // note for future implementor: may contain duplicates if fallback to releaseSlow
+        /**
+         * The references we retain once we complete, for a retry: those to entries we marked unsafe to read, having
+         * (perhaps) partially applied an ATOMIC update. An entry another task marked is not ours to retain.
+         */
+        ArrayList<SafeState<?>> retry;
         int failed;
 
         final List<SafeState<?>> ensureRetry()
@@ -186,6 +190,20 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             if (retry == null)
                 retry = new ArrayList<>(2);
             return retry;
+        }
+
+        final boolean retains(SafeState<?> safeState)
+        {
+            if (retry != null)
+            {
+                // by identity: SafeState#equals compares values
+                for (int i = 0 ; i < retry.size() ; ++i)
+                {
+                    if (retry.get(i) == safeState)
+                        return true;
+                }
+            }
+            return false;
         }
 
         final void addTxnId(TxnId txnId)
@@ -2001,7 +2019,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 if (refs != null)
                 {
                     if (hasIncrementalStarted() && isAtomic())
-                        refs.forEach((key, safeState) -> global(safeState).setUnsafeToRead());
+                        refs.forEach((key, safeState) -> {
+                            global(safeState).setUnsafeToRead();
+                            if (optional != null && !context.abandonPartialSuccess())
+                                optional.ensureRetry().add(safeState);
+                        });
 
                     logger.error("{} was abandoned by a failed prepare, orphaning {}", this, refs.keySet());
                 }
@@ -2092,7 +2114,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             if (!isUnsafeToRead)
             {
                 if (isAtomic())
+                {
                     entry.setUnsafeToRead();
+                    if (!context.abandonPartialSuccess())
+                        ensureOptional().ensureRetry().add(safeState);
+                }
                 else if (!context.abandonPartialSuccess())
                     entry.setInconsistent();
             }
@@ -2202,9 +2228,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             ranges = null;
 
             refs.forEach((key, safeState) -> {
-                if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess())
-                    optional.ensureRetry().add(safeState);
-                else
+                // we retain only the entries we marked unsafe to read: another task's mark is not ours to keep (we
+                // were failed by it, and hold our claim on it for nothing)
+                if (optional == null || !optional.retains(safeState))
                     SaferState.postExecute(safeState, this);
             });
             if (DEBUG_EXECUTION) DebugTask.get(this).onReleasedState();
@@ -2232,9 +2258,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 {
                     try
                     {
-                        if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess())
-                            optional.ensureRetry().add(safeState);
-                        else
+                        if (optional == null || !optional.retains(safeState))
                             SaferState.postExecute(safeState, this);
                     }
                     catch (Throwable t) { suppressedBy.addSuppressed(t); }

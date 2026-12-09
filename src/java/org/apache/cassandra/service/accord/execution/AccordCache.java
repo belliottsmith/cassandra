@@ -98,6 +98,7 @@ import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Sta
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.MODIFIED;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.SAVING;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.WAITING_TO_SAVE;
+import static org.apache.cassandra.service.accord.execution.AccordCacheEntryQueue.RemoveMode.IF_PRESENT;
 
 /**
  * Cache for AccordCommand and AccordCommandsForKey, available memory is shared between the two object types.
@@ -609,7 +610,10 @@ public class AccordCache
                     // released, so that whoever needs it next loads it afresh rather than inheriting the stale failure
                     evict = node.is(FAILED_TO_LOAD) || (node.is(LOADED) && node.isNull());
                 }
-                node.remove(owner, safeRef.setReleased(), null);
+                // an abandoned reference is no longer ours to place or move (see SafeTask#onFailingKeyExclusive), so we may
+                // hold no claim with it
+                boolean abandoned = safeRef.isAbandoned();
+                node.remove(owner, safeRef.setReleased(), abandoned ? IF_PRESENT : null);
 
                 if (node.decrement() == 0)
                 {

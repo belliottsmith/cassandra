@@ -83,6 +83,62 @@ public class AccordPoisonedKeyTest
     }
 
     /**
+     * A batched task queued (by priority, holding a claim) on a key when an ATOMIC round fails for it is failed as the
+     * key is marked; it must release its claim and reference, not retain them as the failed round does: it never applied
+     * anything, and it has completed, so its claim protects nothing and blocks nothing but itself ("FAILED but still
+     * holds the ordered position").
+     */
+    @Test
+    public void taskFailedByAnotherTasksMarkRetainsNothingTest() throws InterruptedException
+    {
+        Env env = new Env(1);
+        env.hasRun.signal(); // no load fails here
+        try
+        {
+            AtomicInteger rounds = new AtomicInteger();
+            AtomicReference<RoutingKey> failingIn = new AtomicReference<>();
+            Condition queuedBehind = Condition.newOneTimeCondition();
+            Condition fanOutDone = Condition.newOneTimeCondition();
+            env.store.execute(atomicFanOut(TxnId.fromValues(1, 1, 0, new Id(1)), env.keys[0], env.keys[1]),
+                              (Consumer<? super SafeCommandStore>) safeStore -> {
+                                  Unseekables<?> batch = safeStore.context().keys();
+                                  if (batch.isEmpty() || rounds.incrementAndGet() != 2)
+                                      return;
+                                  RoutingKey k = (RoutingKey) batch.get(0);
+                                  failingIn.set(k);
+                                  queuedBehind.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                                  throw new InjectedBodyFailure(k);
+                              },
+                              (success, fail) -> fanOutDone.signal());
+            assertTrue("the second round never ran", await(() -> failingIn.get() != null));
+            RoutingKey marked = failingIn.get();
+
+            // a batched task (so it has optional state) queued behind the round on the key it is about to fail for
+            AtomicReference<Object> report = new AtomicReference<>();
+            Condition waiterDone = Condition.newOneTimeCondition();
+            env.store.execute(byPriority(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(marked),
+                                                                     LoadKeys.ASYNC, FindKeys.CONFLICTS, "behind")),
+                              (Consumer<? super SafeCommandStore>) ignore -> report.set("ran"),
+                              (success, fail) -> { report.compareAndSet(null, fail == null ? "success" : fail); waiterDone.signal(); });
+            assertTrue("the task behind the round never queued on " + marked, await(() -> env.references(marked) >= 2));
+
+            queuedBehind.signal();
+            assertTrue("the fan-out never completed", fanOutDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the task behind the round was never notified", waiterDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the task behind the round must be told the outstanding update, and was told " + report.get(),
+                       report.get() instanceof InconsistentEntryException);
+            // only the failed round retains the entry it marked
+            assertTrue("the failed task still holds " + marked + ": " + env.describe(marked),
+                       await(() -> env.references(marked) == 1));
+            env.assertOnlyReported(InjectedBodyFailure.class, InconsistentEntryException.class);
+        }
+        finally
+        {
+            env.close();
+        }
+    }
+
+    /**
      * An ATOMIC consequence is marked fifo at preSetup, taking references (here to its parent's txnId) on which it places
      * claims only as it is set up. If its setup then fails (here on a key another task has marked unsafe to read), it
      * must release those references without requiring the claims it never placed.
