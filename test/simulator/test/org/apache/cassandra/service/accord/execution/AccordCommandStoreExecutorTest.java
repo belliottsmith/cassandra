@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
@@ -335,12 +336,26 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
     public static class RecordingAgent extends TestAgent
     {
         static final List<Throwable> exceptions = new CopyOnWriteArrayList<>();
+        /**
+         * The reports whose cause is a failure we inject. They are expected (a task failed by one may also report it),
+         * but one that escaped to the agent where it should have failed a task leaves that task waiting for ever, and
+         * then shows only here: so we count them, keep the latest, and describe those with any stall (see explainStall).
+         */
+        static final ConcurrentLinkedDeque<Throwable> expected = new ConcurrentLinkedDeque<>();
+        static final AtomicInteger expectedCount = new AtomicInteger();
+        private static final int KEEP_EXPECTED = 16;
 
         @Override
         public void onException(Throwable t)
         {
             if (isExpectedFailure(t))
+            {
+                expectedCount.incrementAndGet();
+                expected.addLast(t);
+                while (expected.size() > KEEP_EXPECTED)
+                    expected.pollFirst();
                 return;
+            }
 
             exceptions.add(t);
             System.out.println("### agent.onException: " + t);
@@ -1531,6 +1546,14 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                               explanation == null ? "  no cycle and no mis-counted waiter: the stall is elsewhere" : explanation);
             for (SafeTask<?> task : stalled)
                 System.out.printf("###   %s is %s: %s%n", task.description(), task.currentState(), QueueCycleDetector.describeReadiness(task));
+            // an injected failure that escaped to the agent rather than failing its task is a stall with no cycle
+            System.out.printf("### %d injected failures were reported to the agent; the latest %d:%n",
+                              RecordingAgent.expectedCount.get(), RecordingAgent.expected.size());
+            for (Throwable t : RecordingAgent.expected)
+            {
+                System.out.println("###   " + t);
+                t.printStackTrace(System.out);
+            }
         }
 
         private void verifyRoundComplete()
@@ -1638,6 +1661,7 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
             }
             if (loadFailures.get() > 0)
                 coverage.append("; loadFailures=").append(loadFailures.get()).append(" failedTasks=").append(failedTaskCount.get());
+            coverage.append("; injected failures reported to the agent=").append(RecordingAgent.expectedCount.get());
             System.out.println(coverage);
         }
 
