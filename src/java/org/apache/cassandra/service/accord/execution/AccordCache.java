@@ -605,7 +605,9 @@ public class AccordCache
                 }
                 else
                 {
-                    evict = node.is(LOADED) && node.isNull();
+                    // an entry whose load failed while we held it (see failedToLoad) is evicted as its last reference is
+                    // released, so that whoever needs it next loads it afresh rather than inheriting the stale failure
+                    evict = node.is(FAILED_TO_LOAD) || (node.is(LOADED) && node.isNull());
                 }
                 node.remove(owner, safeRef.setReleased(), null);
 

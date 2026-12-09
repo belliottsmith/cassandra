@@ -292,6 +292,94 @@ public class AccordExecutorLoadFailureTest
     }
 
     /**
+     * A load that fails while a batched task that cannot be failed holds the entry (a running non-ATOMIC INCR task, so
+     * that nothing is marked or retained) leaves the entry FAILED_TO_LOAD for whoever releases it last to evict (see
+     * {@code AccordCache.failedToLoad}). Once released by all, the failure must not outlive it: a task that arrives
+     * later, once loads succeed again, must load the key afresh, not be failed with the stale failure.
+     */
+    @Test
+    public void failedLoadIsNotReusedOnceReleasedTest() throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey ready = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
+        RoutingKey failing = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(1)));
+        Condition loading = Condition.newOneTimeCondition();
+        Condition release = Condition.newOneTimeCondition();
+        Condition running = Condition.newOneTimeCondition();
+        AtomicReference<Boolean> failLoads = new AtomicReference<>(true);
+
+        RecordingAgent agent = new RecordingAgent();
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, key) -> {
+            if (failing.equals(key) && failLoads.get())
+            {
+                // block until the task is running with its other key, so that it holds this reference when we fail
+                loading.signal();
+                release.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                throw new InjectedLoadFailure(key);
+            }
+            return null;
+        }));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+        try
+        {
+            Condition done = Condition.newOneTimeCondition();
+            ExecutionContext batched = AccordExecutionTestUtils.idempotent(
+                ExecutionContext.contextFor(TxnId.fromValues(1, 1, 0, new Id(1)), null, RoutingKeys.of(ready, failing),
+                                            LoadKeys.INCR, FindKeys.CONFLICTS, "batched"));
+            ExecutionContext context = new ExecutionContext.Wrapped()
+            {
+                @Override public ExecutionContext.ExecutionSequence executionSequence() { return ExecutionContext.ExecutionSequence.BY_PRIORITY; }
+                @Override public ExecutionContext wrapped() { return batched; }
+            };
+            store.execute(context, (Consumer<? super SafeCommandStore>) safeStore -> {
+                running.signal();
+                release.signal();
+                Uninterruptibles.sleepUninterruptibly(50, TimeUnit.MILLISECONDS);
+            }, (success, fail) -> done.signal());
+            assertTrue("the failing key never started loading", loading.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the task never ran", running.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the task was never notified", done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+            // a later task completing means the batched task has finished releasing (see test, above)
+            Condition fenceDone = Condition.newOneTimeCondition();
+            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(ready),
+                                                      LoadKeys.SYNC, FindKeys.CONFLICTS, "fence"),
+                          (Consumer<? super SafeCommandStore>) ignore -> {}, (success, fail) -> fenceDone.signal());
+            assertTrue("the fence task never completed", fenceDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            AtomicReference<String> left = new AtomicReference<>();
+            executor.executeDirectlyWithLock(() -> {
+                AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(failing);
+                left.set(entry == null ? null : entry + " " + entry.status());
+            });
+
+            failLoads.set(false);
+            AtomicReference<Throwable> laterFailure = new AtomicReference<>();
+            Condition laterDone = Condition.newOneTimeCondition();
+            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 3, 0, new Id(1)), null, RoutingKeys.of(failing),
+                                                      LoadKeys.SYNC, FindKeys.CONFLICTS, "later"),
+                          (Consumer<? super SafeCommandStore>) ignore -> {},
+                          (success, fail) -> { laterFailure.set(fail); laterDone.signal(); });
+            assertTrue("the later task never completed", laterDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("a task arriving once loads succeed again was failed with " + laterFailure.get() + " (entry left cached: " + left.get() + ')',
+                       laterFailure.get() == null);
+            for (Throwable t : agent.exceptions)
+                assertTrue("the agent was told " + t + " (" + stack(t) + ')', isInjected(t));
+        }
+        finally
+        {
+            release.signal();
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * R6: a task in {@code TERMINAL_FAILURE} must hold no position on any cache entry, or everything queued behind it
      * waits for a task that will never run again. Several statements in {@code SafeTask.completeExclusiveMayThrow} can
      * throw ahead of its final release of references, and {@code Task.completeExclusiveNoExcept} used only to report
