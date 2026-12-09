@@ -636,6 +636,10 @@ public abstract class AccordExecutor implements CacheSize, LoadExecutor<SafeTask
         {
             if (fail != null)
             {
+                // we have drained the (non-fifo) claims of those waiting, so we mark the entry failed before we notify
+                // them: those that fail (or complete) as we notify them release it holding no claim, which is expected
+                // only of a failed entry (see AccordCacheEntry#removeMode); cache.failedToLoad (below) evicts it, if unreferenced
+                loaded.failedToLoad(fail);
                 // every task that was waiting for this load must be cleaned up, so one failing to do so cannot be
                 // allowed to abandon the others in a queue they will never leave
                 for (SafeTask<?> task : tasks)

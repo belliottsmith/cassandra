@@ -93,6 +93,7 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getAccord;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.AGE_MASK;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.GENERATION_MASK;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.EVICTED;
+import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.FAILED_TO_LOAD;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.LOADED;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.MODIFIED;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.SAVING;
@@ -383,13 +384,18 @@ public class AccordCache
         node.notifyListeners(Listener::onUpdate);
     }
 
+    /**
+     * The load of {@code node} has failed, and those waiting for it have been notified; the entry may already have been
+     * marked failed (see AccordExecutor#onLoadedExclusive), and (if since released by all) evicted
+     */
     <K, V> void failedToLoad(AccordCacheEntry<K, V, ?> node, Throwable cause)
     {
         if (node.references() > 0)
         {
             // a task that was running when the load failed could not be failed along with the waiters, and it still
             // holds the entry; record the failure and leave the eviction to whoever releases it last
-            node.failedToLoad(cause);
+            if (!node.is(FAILED_TO_LOAD))
+                node.failedToLoad(cause);
             return;
         }
 
@@ -399,7 +405,8 @@ public class AccordCache
             return;
         }
         node.unlink();
-        node.failedToLoad(cause);
+        if (!node.is(FAILED_TO_LOAD))
+            node.failedToLoad(cause);
         evict(node, true);
     }
 

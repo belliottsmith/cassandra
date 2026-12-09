@@ -418,6 +418,101 @@ public class AccordExecutorLoadFailureTest
         }
     }
 
+    /**
+     * A batched task already cache queued on its loaded keys (behind a running task) while one of its optional keys is
+     * still loading is failed as that load fails: as it is notified it releases the failed entry, on which it holds no
+     * claim (the load drained the waiters' claims first), which is legal only of an entry already marked FAILED_TO_LOAD.
+     */
+    @Test
+    public void loadFailureOfCacheQueuedWaiterTest() throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey held = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
+        RoutingKey failing = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(1)));
+        Condition loading = Condition.newOneTimeCondition(), releaseLoad = Condition.newOneTimeCondition();
+        Condition running = Condition.newOneTimeCondition(), releaseHolder = Condition.newOneTimeCondition();
+
+        RecordingAgent agent = new RecordingAgent();
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 4, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, key) -> {
+            if (failing.equals(key))
+            {
+                loading.signal();
+                releaseLoad.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                throw new InjectedLoadFailure(key);
+            }
+            return null;
+        }));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+        try
+        {
+            Condition holderDone = Condition.newOneTimeCondition();
+            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 1, 0, new Id(1)), null, RoutingKeys.of(held),
+                                                      LoadKeys.SYNC, FindKeys.CONFLICTS, "holder"),
+                          (Consumer<? super SafeCommandStore>) ignore -> {
+                              running.signal();
+                              releaseHolder.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                          }, (success, fail) -> holderDone.signal());
+            assertTrue("the holder never ran", running.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+            AtomicReference<Throwable> waiterFailure = new AtomicReference<>();
+            Condition waiterDone = Condition.newOneTimeCondition();
+            ExecutionContext async = ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(held, failing),
+                                                                 LoadKeys.ASYNC, FindKeys.CONFLICTS, "waiter");
+            ExecutionContext context = new ExecutionContext.Wrapped()
+            {
+                @Override public ExecutionContext.ExecutionSequence executionSequence() { return ExecutionContext.ExecutionSequence.BY_PRIORITY; }
+                @Override public ExecutionContext wrapped() { return async; }
+            };
+            store.execute(context, (Consumer<? super SafeCommandStore>) ignore -> {},
+                          (success, fail) -> { waiterFailure.set(fail); waiterDone.signal(); });
+            // (whoever next holds the store's lock performs what is pushed to it, if its runner is busy with the holder)
+            assertTrue("the failing key never started loading", drainUntil(executor, loading));
+            // the waiter is cache queued on the held key, behind the holder
+            assertTrue("the waiter never queued on " + held, await(() -> {
+                AtomicReference<Boolean> queued = new AtomicReference<>(false);
+                executor.executeDirectlyWithLock(() -> {
+                    AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(held);
+                    queued.set(entry != null && entry.references() == 2 && !entry.hasNoTasks());
+                });
+                return queued.get();
+            }));
+
+            releaseLoad.signal();
+            assertTrue("the waiter was never notified", drainUntil(executor, waiterDone));
+            releaseHolder.signal();
+            assertTrue("the holder never completed", holderDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the waiter was failed with " + waiterFailure.get(), waiterFailure.get() != null && isInjected(waiterFailure.get()));
+            for (Throwable t : agent.exceptions)
+                assertTrue("the agent was told " + t + " (" + stack(t) + ')', isInjected(t));
+        }
+        finally
+        {
+            releaseLoad.signal();
+            releaseHolder.signal();
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** await {@code condition}, meanwhile taking the executor's (and its stores') locks, whose release performs pushed work */
+    private static boolean drainUntil(AccordExecutor executor, Condition condition) throws InterruptedException
+    {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        while (!condition.await(10, TimeUnit.MILLISECONDS))
+        {
+            if (System.nanoTime() > deadline)
+                return false;
+            executor.executeDirectlyWithLock(() -> {});
+        }
+        return true;
+    }
+
     /** run a task on {@code key} and wait until its entry reports loaded, so that a later task takes a position on it */
     private static void loadIntoCache(AccordExecutor executor, AccordCommandStore store, RoutingKey key) throws InterruptedException
     {
