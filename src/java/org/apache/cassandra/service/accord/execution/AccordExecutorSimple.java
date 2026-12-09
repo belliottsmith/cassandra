@@ -83,6 +83,9 @@ public class AccordExecutorSimple extends AccordExecutor
     protected void run()
     {
         TaskRunner self = TaskRunner.get();
+        // our executor may run us on a thread that is not ours (e.g. inline, in simulations), so restore its previous
+        // active executor once we are done, so that it is not thereafter treated as serving us
+        AccordExecutor prevActive = self.accordActiveExecutor();
         self.setAccordActiveExecutor(AccordExecutorSimple.this);
         lock.lock();
         try
@@ -102,9 +105,16 @@ public class AccordExecutorSimple extends AccordExecutor
         }
         finally
         {
-            if (hasWaitingToRun())
-                executor.execute(this::run);
-            lock.unlock();
+            try
+            {
+                if (hasWaitingToRun())
+                    executor.execute(this::run);
+            }
+            finally
+            {
+                lock.unlock();
+                self.setAccordActiveExecutor(prevActive);
+            }
         }
     }
 
