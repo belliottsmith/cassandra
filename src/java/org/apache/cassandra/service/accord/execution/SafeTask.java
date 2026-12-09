@@ -1148,8 +1148,46 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         return --waitingFor & WAITING_FOR_KEY_MASK;
     }
 
+    /**
+     * An entry we reference may have been marked unsafe to read since we set it up, while we loaded other entries. Its
+     * marker tells only the claims queued on it ({@link AccordCacheEntry#reclaimFifoHead}), and we have placed none
+     * there, so we look before we place them: queued behind the marker's retained claim, we would wait for ever. We are
+     * told what a queued claim is told ({@link #onFailingKeyExclusive}).
+     *
+     * @return true if we have been failed
+     */
+    private boolean failOnKeyMarkedSinceSetupExclusive()
+    {
+        for (SafeState<?> safeState : refs.values())
+        {
+            if (safeState.isAbandoned())
+                continue;
+
+            AccordCacheEntry<?, ?, ?> entry = global(safeState);
+            if (!entry.isUnsafeToRead())
+                continue;
+
+            if (!isContinuation() && !hasIncrementalStarted())
+            {
+                tryFailAndCompleteUnexecutedExclusive(new InconsistentEntryException(entry.key()), FAILED);
+                return true;
+            }
+
+            // as onFailingKeyExclusive: a continuation gives up on the key and carries on with the others
+            if (callback != null)
+                reportFailureExclusiveNoExcept(new InconsistentEntryException(entry.key()), true);
+            safeState.setAbandoned();
+            if (entry.isCommandsForKey())
+                ensureOptional().failed++;
+        }
+        return false;
+    }
+
     private void waitOnTxnsExclusive()
     {
+        if (CACHE_QUEUES_ENABLED && failOnKeyMarkedSinceSetupExclusive())
+            return;
+
         waitingAt = Math.max(createdAt, nanoTime());
         ExclusiveExecutor exclusiveExecutor = commandStore.exclusiveExecutor();
         executor().runnable.incrementArrivals(this);
