@@ -227,7 +227,7 @@ public class ShardedHitRate
         return snapshot.totalHits + snapshot.totalMisses;
     }
 
-    public double hitRateAllTime()
+    public synchronized double hitRateAllTime()
     {
         maybeRefresh();
         long totalRequests = snapshot.totalHits + snapshot.totalMisses;
@@ -236,13 +236,13 @@ public class ShardedHitRate
         return snapshot.totalHits / (double)(snapshot.totalHits + snapshot.totalMisses);
     }
 
-    public double hitRate(int minutes)
+    public synchronized double hitRate(int minutes)
     {
         maybeRefresh();
         return snapshot.hitRate(minutes);
     }
 
-    public double requestsPerSecond(int minutes)
+    public synchronized double requestsPerSecond(int minutes)
     {
         maybeRefresh();
         return snapshot.requests(minutes) / (minutes * 60d);
