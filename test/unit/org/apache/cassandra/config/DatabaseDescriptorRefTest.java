@@ -87,6 +87,7 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.AccordConfig$JournalConfig$StopMarkerFailurePolicy",
     "org.apache.cassandra.config.AccordConfig$MinEpochRetrySpec",
     "org.apache.cassandra.config.AccordConfig$MixedTimeSourceHandling",
+    "org.apache.cassandra.config.AccordConfig$QueueBalancingModel",
     "org.apache.cassandra.config.AccordConfig$QueuePriorityModel",
     "org.apache.cassandra.config.AccordConfig$QueueShardModel",
     "org.apache.cassandra.config.AccordConfig$QueueSubmissionModel",
