@@ -44,6 +44,12 @@ public class AccordTimeService implements TimeService
         return nowMicros();
     }
 
+    @Override
+    public TimeUnit nowUnit()
+    {
+        return TimeUnit.MICROSECONDS;
+    }
+
     public static long nowMicros()
     {
         return PRECISE_MICROS ? currentTimeMicros() : FBUtilities.timestampMicros();
